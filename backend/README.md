@@ -237,17 +237,19 @@ Content-Type: application/json
 只有车控运行时、车辆会话和 `STATION_URL_TEMPLATE` 均已配置时接口才启用。下单与车控使用相同的
 `NIO_CONTROL_API_KEY` / `X-Vehicle-Control-Key`，仍需同时提供普通 `API_KEY`。
 
-### 本地优先的换电站名称搜索
+### 换电站搜索
 
-`GET /api/v1/stations/search?name=红星美凯龙滨海` 先搜索本地 `swap_stations`；只有本地无结果时
-才调用蔚来地图。后端只保留远端 `recharge` 分类中 `sub_type=PowerSwap` 且 ID 为 `PS-NIO-*`
-的结果，并把名称、ID、地址和经纬度幂等写回本地。响应 `source` 为 `local` 或 `remote`。
+`GET /api/v1/stations?q=闽侯` 和 `GET /api/v1/stations/search?name=闽侯` 同时查询蔚来地图与本地目录。
+按站点 ID 去重，优先显示远端结果，再补充本地匹配项。远端的换电站名称、地址和坐标会写回目录。
+响应中的 `source` 为 `remote`（蔚来）、`merged`（合并）或 `local`（远端不可用时的本地匹配）。
+省略或留空 `q` 时仅读取本地目录。
 
 ### 周边地图查询与到站粗估
 
-`POST /api/v1/stations/nearby` 接收 JSON `latitude` 和 `longitude`，调用 NIO CN 只读地图
-`around/recall` 接口并只返回换电站图钉，附地理直线距离。结果来自固定地图视窗，不能当作指定
-半径内的完整站点名单。查询坐标不会出现在响应中。此接口也以 `nio_nearby_swap_stations`
+`POST /api/v1/stations/nearby` 接收地图中心 `latitude`、`longitude`，可选 `zoom_level` 和
+`screen_ratio`（高宽比）。传入 `latitude_delta`、`longitude_delta` 时只显示视野内的站点，
+上游不可用时可返回该范围的缓存。传入 `vehicle_latitude`、`vehicle_longitude` 后，距离从车辆位置计算，
+否则从地图中心计算。两组坐标参数分别成对传入。地图图钉不保证覆盖半径内所有站点。此接口也以 `nio_nearby_swap_stations`
 暴露给 MCP；`/swap/scan` 属于可能创建订单的换电流程，不用于周边搜索。
 
 `GET /api/v1/stations/{id}/live` 返回完整分时费率、当前费率及站点说明；队列与电池就绪
@@ -440,8 +442,8 @@ cargo run --locked -- backfill-tracks --concurrency 20  # 上游限流时降低�
 
 以下站点目录接口也必须提供同一个后端 `API_KEY`：
 
-- `GET /api/v1/stations?limit=100&offset=0&q=滨海`：按站点 ID、名称、地址或运营方搜索，结果按最近一次换电时间倒序返回；`q` 可省略；
-- `GET /api/v1/stations/search?name=红星美凯龙滨海`：先查本地目录，本地无结果时才远端搜索，并把换电站名称、ID、地址和经纬度写回本地；
+- `GET /api/v1/stations?limit=100&offset=0&q=滨海`：按关键词合并蔚来结果与本地匹配项，省略 `q` 时仅列出本地站点；
+- `GET /api/v1/stations/search?name=红星美凯龙滨海`：按名称搜索蔚来并合并本地结果，按站点 ID 去重；
 - `GET /api/v1/stations/{station_id}`：按站点 ID 查询单个映射，未收录时返回 `404 station_not_found`。
 - `GET /api/v1/stations/{station_id}/live`：使用后端站点请求模板实时返回当前费率和 75 kWh 可用电池数量；可用口径与 App 一致，为未占用且 SOC 不低于 92%。新版上游不再返回电池 ID，容量优先按 `battery_cap_series` 判断：`0=70 kWh`、`3=75 kWh`、`2=400V 100 kWh`、`8=102 kWh`；描述明确写着 102 kWh 时以描述为准。生产日期仅在旧版响应仍带电池 ID 时可解析。
 
