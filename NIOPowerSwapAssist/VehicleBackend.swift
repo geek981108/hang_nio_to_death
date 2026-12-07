@@ -1213,9 +1213,45 @@ struct DailyCheckInOutcome: Decodable, Equatable, Sendable {
     }
 }
 
+struct StationViewport: Equatable, Sendable {
+    let latitude: Double
+    let longitude: Double
+    let latitudeDelta: Double
+    let longitudeDelta: Double
+    let zoomLevel: Int
+    let screenRatio: Double
+}
+
 struct NearbyStationsRequestPayload: Encodable, Sendable {
     let latitude: Double
     let longitude: Double
+    let latitudeDelta: Double?
+    let longitudeDelta: Double?
+    let zoomLevel: Int?
+    let screenRatio: Double?
+    let vehicleLatitude: Double?
+    let vehicleLongitude: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case latitude, longitude
+        case latitudeDelta = "latitude_delta"
+        case longitudeDelta = "longitude_delta"
+        case zoomLevel = "zoom_level"
+        case screenRatio = "screen_ratio"
+        case vehicleLatitude = "vehicle_latitude"
+        case vehicleLongitude = "vehicle_longitude"
+    }
+
+    init(latitude: Double, longitude: Double, viewport: StationViewport? = nil) {
+        self.latitude = viewport?.latitude ?? latitude
+        self.longitude = viewport?.longitude ?? longitude
+        latitudeDelta = viewport?.latitudeDelta
+        longitudeDelta = viewport?.longitudeDelta
+        zoomLevel = viewport?.zoomLevel
+        screenRatio = viewport?.screenRatio
+        vehicleLatitude = viewport == nil ? nil : latitude
+        vehicleLongitude = viewport == nil ? nil : longitude
+    }
 }
 
 struct NearbyStation: Decodable, Equatable, Identifiable, Sendable {
@@ -2252,7 +2288,7 @@ struct BackendClient: Sendable {
         return try decode(data: data, response: response)
     }
 
-    func makeNearbyStationsRequest(latitude: Double, longitude: Double) throws -> URLRequest {
+    func makeNearbyStationsRequest(latitude: Double, longitude: Double, viewport: StationViewport? = nil) throws -> URLRequest {
         guard latitude.isFinite, longitude.isFinite,
               (-90.0...90.0).contains(latitude),
               (-180.0...180.0).contains(longitude) else {
@@ -2266,13 +2302,13 @@ struct BackendClient: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(
-            NearbyStationsRequestPayload(latitude: latitude, longitude: longitude)
+            NearbyStationsRequestPayload(latitude: latitude, longitude: longitude, viewport: viewport)
         )
         return request
     }
 
-    func fetchNearbyStations(latitude: Double, longitude: Double) async throws -> NearbyStationResult {
-        let request = try makeNearbyStationsRequest(latitude: latitude, longitude: longitude)
+    func fetchNearbyStations(latitude: Double, longitude: Double, viewport: StationViewport? = nil) async throws -> NearbyStationResult {
+        let request = try makeNearbyStationsRequest(latitude: latitude, longitude: longitude, viewport: viewport)
         let (data, response) = try await session.data(for: request)
         return try decode(data: data, response: response)
     }

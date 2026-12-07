@@ -1,3 +1,4 @@
+import CryptoKit
 import Combine
 import Foundation
 import UIKit
@@ -1556,19 +1557,73 @@ final class VehicleViewModel: ObservableObject {
         return live
     }
 
-    func fetchSwapStations(search: String? = nil) async throws -> [SwapStation] {
+    private var directoryFile: URL? {
+        guard let config = try? settingsStore.configuration(),
+              let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let tag = CryptoKit.SHA256.hash(data: Data((config.baseURL.absoluteString + "\n" + config.apiKey).utf8))
+            .prefix(16).map { String(format: "%02x", $0) }.joined()
+        return root.appendingPathComponent("swap-directory-v1-\(tag).json")
+    }
+
+    func cachedDirectory() -> StationDirectory {
+        guard let url = directoryFile, let data = try? Data(contentsOf: url),
+              let directory = try? JSONDecoder().decode(StationDirectory.self, from: data) else { return StationDirectory() }
+        return directory
+    }
+
+    private func persistDirectory(_ directory: StationDirectory) {
+        guard let url = directoryFile, let data = try? JSONEncoder().encode(directory) else { return }
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    func refreshDirectory(force: Bool = false) async throws -> StationDirectory {
+        let revision = settingsRevision
+        var directory = cachedDirectory()
+        if !force, let date = directory.refreshed, Date().timeIntervalSince(date) < 6 * 3600, !directory.items.isEmpty {
+            return directory
+        }
+        var offset = 0
+        var seen = Set<String>()
+        while true {
+            let page = try await fetchSwapStations(offset: offset)
+            guard revision == settingsRevision else { throw BackendClientError.configurationChanged }
+            try Task.checkCancellation()
+            let before = seen.count
+            seen.formUnion(page.items.map(\.stationID))
+            directory.add(page.items)
+            if page.items.count < page.limit { break }
+            guard seen.count > before, page.limit > 5 else { throw URLError(.cannotParseResponse) }
+            offset += page.items.count - 5
+        }
+        let concurrent = cachedDirectory()
+        directory.items.merge(concurrent.items) { current, _ in current }
+        directory.refreshed = Date()
+        persistDirectory(directory)
+        return directory
+    }
+
+    func supplementDirectory(_ name: String) async throws -> (StationDirectory, [StationDirectoryItem], Bool) {
+        let page = try await fetchSwapStations(search: name)
+        try Task.checkCancellation()
+        var directory = cachedDirectory()
+        directory.add(page.items)
+        persistDirectory(directory)
+        return (directory, page.items.map(StationDirectoryItem.init), page.source == "local")
+    }
+
+    func fetchSwapStations(search: String? = nil, offset: Int = 0) async throws -> SwapStationPage {
         #if DEBUG
-        if isDesignPreview { return [] }
+        if isDesignPreview { return SwapStationPage(source: "preview", items: [], limit: 200, offset: 0) }
         #endif
         guard let configuration = try? settingsStore.configuration() else {
             throw BackendClientError.invalidBaseURL
         }
         let revision = settingsRevision
         let page = try await client(for: configuration)
-            .fetchSwapStations(limit: 200, search: search)
+            .fetchSwapStations(limit: 200, offset: offset, search: search)
         guard revision == settingsRevision else { throw BackendClientError.configurationChanged }
         try Task.checkCancellation()
-        return page.items
+        return page
     }
 
     func fetchVehicleTripTrack(journeyID: String) async throws -> VehicleTripTrack {
@@ -1587,7 +1642,7 @@ final class VehicleViewModel: ObservableObject {
         return track
     }
 
-    func fetchNearbyStations(latitude: Double, longitude: Double) async throws -> NearbyStationResult {
+    func fetchNearbyStations(latitude: Double, longitude: Double, viewport: StationViewport? = nil) async throws -> NearbyStationResult {
         #if DEBUG
         if isDesignPreview {
             return NearbyStationResult(
@@ -1605,7 +1660,7 @@ final class VehicleViewModel: ObservableObject {
         }
         let revision = settingsRevision
         let result = try await client(for: configuration)
-            .fetchNearbyStations(latitude: latitude, longitude: longitude)
+            .fetchNearbyStations(latitude: latitude, longitude: longitude, viewport: viewport)
         guard revision == settingsRevision else { throw BackendClientError.configurationChanged }
         try Task.checkCancellation()
         return result

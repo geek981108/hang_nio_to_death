@@ -197,88 +197,112 @@ struct BackendStationPickerView: View {
     let onAdded: (InfoRequest, String, String) -> Void
 
     @State private var query = ""
-    @State private var stations: [SwapStation] = []
-    @State private var isLoading = false
+    @State private var directory = StationDirectory()
+    @State private var matches: [StationDirectoryItem] = []
+    @State private var matchedTerm = ""
+    @State private var revision = UUID()
+    private struct Lookup: Hashable {
+        let term: String
+        let revision: UUID
+    }
+    @State private var remoteRows: [StationDirectoryItem] = []
     @State private var errorMessage: String?
-    @State private var loadToken = UUID()
+    @State private var syncFailed = false
+    @State private var syncing = false
+    @State private var onlineQuery: String?
+    @State private var completedQuery: String?
+    @State private var searchTask: Task<Void, Never>?
+    @State private var generation = UUID()
+    @State private var syncGeneration = UUID()
+
+    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var results: [StationDirectoryItem] {
+        guard !term.isEmpty else { return [] }
+        let local = matchedTerm == term ? matches : []
+        let known = Set(local.map(\.id))
+        return local + ((completedQuery == term || errorMessage != nil) ? remoteRows.filter { !known.contains($0.id) } : [])
+    }
 
     var body: some View {
         let savedIDs = savedStationIDs
-
+        let rows = results
         NavigationStack {
             List {
                 if !vehicleViewModel.isConfigured {
+                    Label("请先在换电站页面右上角配置后端。", systemImage: "server.rack")
+                        .foregroundStyle(.secondary)
+                } else if term.isEmpty {
                     Section {
-                        Label(
-                            "请先从换电站页面右上角的菜单配置车辆后端。",
-                            systemImage: "server.rack"
-                        )
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
+                        ContentUnavailableView("搜索换电站", systemImage: "magnifyingglass",
+                            description: Text("输入城市、区县、站名、地址或站点 ID。输入时只查本机，按搜索键可联网补查。"))
                     }
-                }
-
-                if templateRequest == nil && !vehicleViewModel.isConfigured {
+                } else {
                     Section {
-                        Label(
-                            "请先通过 cURL 添加一个换电站，后续站点将复用它的授权和请求参数。",
-                            systemImage: "key.horizontal"
-                        )
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
+                        Button { supplement() } label: {
+                            HStack {
+                                if onlineQuery != nil { ProgressView().controlSize(.small) }
+                                else { Image(systemName: "network") }
+                                Text(onlineQuery == nil ? "联网补查「\(term)」" : "正在联网补查…").lineLimit(1)
+                            }
+                        }
+                        .disabled(onlineQuery != nil)
+                        if let errorMessage {
+                            Text(errorMessage).font(.footnote).foregroundStyle(.orange)
+                        } else if rows.isEmpty && matchedTerm == term && onlineQuery == nil {
+                            Text(completedQuery == term ? "没有查到匹配站点，试试区县或地标名称。" :
+                                 (syncing ? "正在同步站点目录…" : "本机暂无匹配，可联网补查。"))
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                    if !rows.isEmpty {
+                        Section(completedQuery == term ? "合并结果 · \(rows.count)" : "本机匹配 · \(rows.count)") {
+                            ForEach(rows) { station in
+                                Button { add(station) } label: {
+                                    stationRow(station, isSaved: savedIDs.contains(station.stationID))
+                                }
+                                .foregroundStyle(.primary)
+                                .disabled(savedIDs.contains(station.stationID))
+                            }
+                        }
                     }
                 }
-
-                if isLoading && stations.isEmpty {
-                    HStack {
-                        Spacer()
-                        ProgressView("正在查询后端站点…")
-                        Spacer()
+                if vehicleViewModel.isConfigured {
+                    Section {
+                        HStack {
+                            if syncing { ProgressView().controlSize(.small) }
+                            else { Image(systemName: syncFailed ? "wifi.slash" : "externaldrive") }
+                            Text(syncing ? "同步目录中 · 本机 \(directory.items.count) 座" :
+                                 (syncFailed ? "同步失败 · 本机 \(directory.items.count) 座" : "本机目录 · \(directory.items.count) 座"))
+                            Spacer()
+                            if !syncing {
+                                Button("更新") { Task { await sync(force: true) } }.buttonStyle(.borderless)
+                            }
+                        }
+                        .font(.footnote).foregroundStyle(.secondary)
+                    } footer: {
+                        Text("目录可能不全。选择站点后再获取电池、排队和费率信息。")
                     }
-                } else if stations.isEmpty && errorMessage == nil
-                    && vehicleViewModel.isConfigured {
-                    ContentUnavailableView(
-                        query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? "后端暂无换电站" : "没有匹配的换电站",
-                        systemImage: "bolt.car",
-                        description: Text("可按站点名称、ID、地址或运营方搜索。")
-                    )
-                }
-
-                if isLoading && !stations.isEmpty {
-                    HStack {
-                        Spacer()
-                        ProgressView("正在更新结果…")
-                        Spacer()
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                }
-
-                ForEach(stations) { station in
-                    Button {
-                        add(station)
-                    } label: {
-                        stationRow(station, isSaved: savedIDs.contains(station.stationID))
-                    }
-                    .foregroundStyle(.primary)
-                    .disabled(
-                        (templateRequest == nil && !vehicleViewModel.isConfigured)
-                            || savedIDs.contains(station.stationID)
-                    )
-                }
-
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
                 }
             }
-            .navigationTitle("从后端添加")
+            .navigationTitle("搜索换电站")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, prompt: "名称、站点 ID 或地址")
-            .refreshable { await loadStations(debounce: false) }
-            .task(id: query) { await loadStations(debounce: true) }
+            .searchable(text: $query, prompt: "城市、区县、名称、地址或 ID")
+            .task(id: Lookup(term: term, revision: revision)) {
+                let (q, version) = (term, revision)
+                let found = await directory.find(q)
+                guard !Task.isCancelled, q == term, version == revision else { return }
+                matches = found
+                matchedTerm = q
+            }
+            .onSubmit(of: .search) { supplement() }
+            .onChange(of: query) { _, _ in clearSupplement() }
+            .refreshable { await sync(force: true) }
+            .task {
+                directory = vehicleViewModel.cachedDirectory()
+                revision = UUID()
+                await sync(force: false)
+            }
+            .onDisappear { clearSupplement() }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { isPresented = false }
@@ -287,7 +311,57 @@ struct BackendStationPickerView: View {
         }
     }
 
-    private func stationRow(_ station: SwapStation, isSaved: Bool) -> some View {
+    private func clearSupplement() {
+        generation = UUID()
+        searchTask?.cancel()
+        onlineQuery = nil
+        completedQuery = nil
+        remoteRows = []
+        errorMessage = nil
+    }
+
+    private func sync(force: Bool) async {
+        guard vehicleViewModel.isConfigured else { return }
+        let current = UUID()
+        syncGeneration = current
+        syncing = true
+        defer { if current == syncGeneration { syncing = false } }
+        do {
+            let snapshot = try await vehicleViewModel.refreshDirectory(force: force)
+            guard current == syncGeneration, !Task.isCancelled else { return }
+            directory = snapshot
+            revision = UUID()
+            syncFailed = false
+        } catch {
+            if current == syncGeneration && !error.isTaskCancellation { syncFailed = true }
+        }
+    }
+
+    private func supplement() {
+        let q = term
+        guard !q.isEmpty, onlineQuery == nil, vehicleViewModel.isConfigured else { return }
+        clearSupplement()
+        let token = generation
+        onlineQuery = q
+        searchTask = Task { @MainActor in
+            defer { if token == generation { onlineQuery = nil } }
+            do {
+                let (snapshot, rows, localOnly) = try await vehicleViewModel.supplementDirectory(q)
+                guard token == generation, !Task.isCancelled, q == term else { return }
+                directory.items.merge(snapshot.items) { _, fresh in fresh }
+                revision = UUID()
+                remoteRows = rows
+                if localOnly { errorMessage = "蔚来搜索暂时不可用，已保留目录中的站点。" }
+                else { completedQuery = q }
+            } catch {
+                guard token == generation, !Task.isCancelled, !error.isTaskCancellation else { return }
+                errorMessage = "联网补查失败，请稍后重试。本机搜索仍可用。"
+            }
+        }
+    }
+
+
+    private func stationRow(_ station: StationDirectoryItem, isSaved: Bool) -> some View {
         HStack(spacing: 12) {
             Image(systemName: isSaved ? "checkmark.circle.fill" : "plus.circle.fill")
                 .font(.title3)
@@ -321,49 +395,7 @@ struct BackendStationPickerView: View {
         })
     }
 
-    private func loadStations(debounce: Bool) async {
-        let token = UUID()
-        loadToken = token
-        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard vehicleViewModel.isConfigured else {
-            stations = []
-            errorMessage = nil
-            isLoading = false
-            return
-        }
-
-        if debounce && !normalizedQuery.isEmpty {
-            do {
-                try await Task.sleep(for: .milliseconds(300))
-            } catch {
-                return
-            }
-        }
-        guard loadToken == token, !Task.isCancelled else { return }
-        isLoading = true
-        errorMessage = nil
-        defer {
-            if loadToken == token { isLoading = false }
-        }
-
-        do {
-            let result = try await vehicleViewModel.fetchSwapStations(
-                search: normalizedQuery.isEmpty ? nil : normalizedQuery
-            )
-            guard loadToken == token, !Task.isCancelled else { return }
-            stations = result
-        } catch is CancellationError {
-            return
-        } catch {
-            guard loadToken == token, !Task.isCancelled else { return }
-            errorMessage = (error as? LocalizedError)?.errorDescription
-                ?? error.localizedDescription
-            stations = []
-        }
-    }
-
-    private func add(_ station: SwapStation) {
+    private func add(_ station: StationDirectoryItem) {
         do {
             // The backend queries saved stations itself, so a captured request is
             // only needed when there is no backend to ask.
@@ -421,6 +453,10 @@ struct NearbyStationsSheetView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var viewport: StationViewport?
+    @State private var mapRequest = UUID()
+    @State private var localPins: [String: NearbyStation] = [:]
+    @State private var mapUsesCache = false
     @State private var stationToSendToVehicle: NearbyStation?
 
     private var vehicleCoordinate: VehicleCoordinate? {
@@ -442,6 +478,15 @@ struct NearbyStationsSheetView: View {
                         if let vehicleCoordinate {
                             mapSection(vehicleCoordinate: vehicleCoordinate)
 
+                            if mapUsesCache {
+                                Label("地图服务暂时不可用，显示缓存站点", systemImage: "clock.arrow.circlepath")
+                                    .font(.footnote)
+                                    .foregroundStyle(.orange)
+                            } else if !stations.isEmpty {
+                                Text("已合并本机目录，站点运营情况以实时查询为准。")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+
                             if let selected = selectedStation {
                                 selectedStationCard(selected, from: vehicleCoordinate)
                             }
@@ -451,7 +496,7 @@ struct NearbyStationsSheetView: View {
                             } else if isLoading && stations.isEmpty {
                                 HStack {
                                     Spacer()
-                                    ProgressView("正在搜索车辆附近换电站…")
+                                    ProgressView("正在搜索地图范围内的换电站…")
                                     Spacer()
                                 }
                                 .nioCard(cornerRadius: 20, padding: 24)
@@ -507,7 +552,14 @@ struct NearbyStationsSheetView: View {
                 }
             }
             .task {
-                await loadNearbyStations()
+                mergeDirectory(vehicleViewModel.cachedDirectory())
+                if let updated = try? await vehicleViewModel.refreshDirectory(), !Task.isCancelled {
+                    mergeDirectory(updated)
+                }
+            }
+            .task(id: viewport) {
+                guard viewport != nil else { return }
+                await loadNearbyStations(debounce: true)
             }
             .task(id: selectedStation?.stationID) {
                 guard let selected = selectedStation, let vehicleCoordinate else { return }
@@ -534,6 +586,46 @@ struct NearbyStationsSheetView: View {
     }
 
     private func mapSection(vehicleCoordinate: VehicleCoordinate) -> some View {
+        GeometryReader { geometry in
+            stationMap(vehicleCoordinate: vehicleCoordinate)
+                .onAppear {
+                    if viewport == nil { centerOnVehicle(vehicleCoordinate) }
+                }
+                .onMapCameraChange(frequency: .onEnd) { context in
+                    updateViewport(context.region, size: geometry.size)
+                }
+        }
+        .frame(height: 256)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(alignment: .topLeading) {
+            if isLoading || !stations.isEmpty {
+                Label(isLoading ? "正在更新站点…" : "视野内 \(stations.count) 座换电站", systemImage: "bolt.fill")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(12)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.3)) { centerOnVehicle(vehicleCoordinate) }
+            } label: {
+                Image(systemName: "location.fill.viewfinder")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AppPalette.blue)
+                    .frame(width: 38, height: 38)
+                    .background(.regularMaterial, in: Circle())
+                    .shadow(color: .black.opacity(0.16), radius: 5, y: 2)
+            }
+            .accessibilityLabel("回到车辆附近")
+            .padding(12)
+        }
+        .nioCard(cornerRadius: 24, padding: 10)
+    }
+
+    private func stationMap(vehicleCoordinate: VehicleCoordinate) -> some View {
         Map(position: $cameraPosition) {
             Annotation(
                 "当前车辆",
@@ -579,35 +671,6 @@ struct NearbyStationsSheetView: View {
             }
         }
         .mapStyle(.standard(elevation: .realistic))
-        .frame(height: 256)
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(alignment: .topLeading) {
-            if !stations.isEmpty {
-                Label("视野内 \(stations.count) 座换电站", systemImage: "bolt.fill")
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .background(.regularMaterial, in: Capsule())
-                    .padding(12)
-            }
-        }
-        .overlay(alignment: .bottomTrailing) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.3)) {
-                    cameraPosition = overviewCameraPosition(vehicleCoordinate: vehicleCoordinate)
-                }
-            } label: {
-                Image(systemName: "location.fill.viewfinder")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(AppPalette.blue)
-                    .frame(width: 38, height: 38)
-                    .background(.regularMaterial, in: Circle())
-                    .shadow(color: .black.opacity(0.16), radius: 5, y: 2)
-            }
-            .accessibilityLabel("显示全部附近换电站")
-            .padding(12)
-        }
-        .nioCard(cornerRadius: 24, padding: 10)
     }
 
     private func selectedStationCard(
@@ -625,7 +688,7 @@ struct NearbyStationsSheetView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                Text(String(format: "直线 %.1f km", station.straightLineDistanceKm))
+                Text(String(format: "距车 %.1f km", station.straightLineDistanceKm))
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(AppPalette.blue)
                     .padding(.horizontal, 10)
@@ -719,7 +782,7 @@ struct NearbyStationsSheetView: View {
     private var stationListCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("按直线距离排序", systemImage: "list.bullet")
+                Label("按距车直线距离排序", systemImage: "list.bullet")
                     .font(.headline)
                 Spacer()
                 Text("\(stations.count) 座")
@@ -796,53 +859,98 @@ struct NearbyStationsSheetView: View {
         }
     }
 
-    private func overviewCameraPosition(vehicleCoordinate: VehicleCoordinate) -> MapCameraPosition {
-        var coords = stations.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
-        coords.append(CLLocationCoordinate2D(latitude: vehicleCoordinate.latitude, longitude: vehicleCoordinate.longitude))
-        guard let first = coords.first else { return .automatic }
-        var minLat = first.latitude
-        var maxLat = first.latitude
-        var minLon = first.longitude
-        var maxLon = first.longitude
-        for coord in coords.dropFirst() {
-            minLat = min(minLat, coord.latitude)
-            maxLat = max(maxLat, coord.latitude)
-            minLon = min(minLon, coord.longitude)
-            maxLon = max(maxLon, coord.longitude)
-        }
-        return .region(MKCoordinateRegion(
-            center: CLLocationCoordinate2D(
-                latitude: (minLat + maxLat) / 2,
-                longitude: (minLon + maxLon) / 2
-            ),
-            span: MKCoordinateSpan(
-                latitudeDelta: max(maxLat - minLat, 0.02) * 1.35,
-                longitudeDelta: max(maxLon - minLon, 0.02) * 1.35
-            )
+    private func centerOnVehicle(_ vehicle: VehicleCoordinate) {
+        cameraPosition = .region(MKCoordinateRegion(
+            center: .init(latitude: vehicle.latitude, longitude: vehicle.longitude),
+            latitudinalMeters: 16000, longitudinalMeters: 16000
         ))
     }
 
-    private func loadNearbyStations() async {
-        guard let vehicleCoordinate, !isLoading else { return }
+    private func updateViewport(_ region: MKCoordinateRegion, size: CGSize) {
+        let lat = region.center.latitude, lon = region.center.longitude
+        let height = region.span.latitudeDelta, width = region.span.longitudeDelta
+        guard size.width > 0, size.height > 0, width.isFinite, height.isFinite,
+              width > 0, height > 0, CLLocationCoordinate2DIsValid(region.center) else { return }
+        let zoom = log2(360 * Double(size.width) / (256 * width))
+        guard zoom.isFinite else { return }
+        let next = StationViewport(
+            latitude: lat, longitude: lon,
+            latitudeDelta: min(180, height), longitudeDelta: min(360, width),
+            zoomLevel: Int(min(19, max(4, zoom.rounded()))),
+            screenRatio: Double(size.height / size.width)
+        )
+        if let old = viewport, old.zoomLevel == next.zoomLevel,
+           abs(old.latitude - lat) < height * 0.005,
+           abs(old.longitude - lon) < width * 0.005,
+           abs(old.latitudeDelta - height) < height * 0.005,
+           abs(old.longitudeDelta - width) < width * 0.005 { return }
+        mapRequest = UUID()
+        viewport = next
+    }
+
+    private func mergeDirectory(_ directory: StationDirectory) {
+        for item in directory.items.values where localPins[item.id] == nil {
+            guard let lat = item.latitude, let lon = item.longitude,
+                  (-90.0...90.0).contains(lat), (-180.0...180.0).contains(lon), lat != 0 || lon != 0 else { continue }
+            localPins[item.id] = NearbyStation(stationID: item.id, name: item.stationName,
+                latitude: lat, longitude: lon, straightLineDistanceKm: 0)
+        }
+        if let viewport, let vehicleCoordinate {
+            showStations(Array(localPins.values), in: viewport, from: vehicleCoordinate)
+            if !stations.isEmpty && errorMessage != nil { errorMessage = nil; mapUsesCache = true }
+        }
+    }
+
+    private func loadNearbyStations(debounce: Bool = false) async {
+        guard let vehicle = vehicleCoordinate, let area = viewport else { return }
+        let token = UUID()
+        mapRequest = token
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        mapUsesCache = false
+        defer { if mapRequest == token { isLoading = false } }
         do {
+            showStations(Array(localPins.values), in: area, from: vehicle)
+            if debounce { try await Task.sleep(for: .milliseconds(350)) }
+            guard mapRequest == token, viewport == area, !Task.isCancelled else { return }
             let result = try await vehicleViewModel.fetchNearbyStations(
-                latitude: vehicleCoordinate.latitude,
-                longitude: vehicleCoordinate.longitude
+                latitude: vehicle.latitude, longitude: vehicle.longitude, viewport: area
             )
-            stations = result.stations
-            if selectedStationID == nil || !result.stations.contains(where: { $0.stationID == selectedStationID }) {
-                selectedStationID = result.stations.first?.stationID
+            guard mapRequest == token, viewport == area, !Task.isCancelled else { return }
+            for station in result.stations {
+                let old = localPins[station.id]
+                localPins[station.id] = NearbyStation(stationID: station.id, name: station.name ?? old?.name,
+                    latitude: station.latitude, longitude: station.longitude, straightLineDistanceKm: station.straightLineDistanceKm)
             }
-            cameraPosition = overviewCameraPosition(vehicleCoordinate: vehicleCoordinate)
+            mapUsesCache = result.source == "local"
+            showStations(Array(localPins.values), in: area, from: vehicle)
         } catch {
-            if !error.isTaskCancellation {
+            guard mapRequest == token, viewport == area, !Task.isCancelled, !error.isTaskCancellation else { return }
+            showStations(Array(localPins.values), in: area, from: vehicle)
+            if stations.isEmpty {
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            } else {
+                mapUsesCache = true
             }
         }
     }
+
+    private func showStations(_ pins: [NearbyStation], in area: StationViewport, from vehicle: VehicleCoordinate) {
+        let origin = CLLocation(latitude: vehicle.latitude, longitude: vehicle.longitude)
+        var visible: [NearbyStation] = []
+        for pin in pins {
+            guard abs(pin.latitude - area.latitude) <= area.latitudeDelta / 2,
+                  abs(pin.longitude - area.longitude) <= area.longitudeDelta / 2 else { continue }
+            let distance = origin.distance(from: CLLocation(latitude: pin.latitude, longitude: pin.longitude))
+            visible.append(NearbyStation(stationID: pin.stationID, name: pin.name,
+                latitude: pin.latitude, longitude: pin.longitude, straightLineDistanceKm: distance / 1000))
+        }
+        stations = visible.sorted { $0.straightLineDistanceKm < $1.straightLineDistanceKm }
+        if !stations.contains(where: { $0.stationID == selectedStationID }) {
+            selectedStationID = stations.first?.stationID
+        }
+    }
+
 
     private func loadEnergyEstimate(
         for station: NearbyStation,
