@@ -201,6 +201,8 @@ struct BackendStationPickerView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var loadToken = UUID()
+    @State private var searchCache: [String: [SwapStation]] = [:]
+    @State private var usingCache = false
 
     var body: some View {
         let savedIDs = savedStationIDs
@@ -232,14 +234,14 @@ struct BackendStationPickerView: View {
                 if isLoading && stations.isEmpty {
                     HStack {
                         Spacer()
-                        ProgressView("正在查询后端站点…")
+                        ProgressView("正在查询换电站…")
                         Spacer()
                     }
                 } else if stations.isEmpty && errorMessage == nil
                     && vehicleViewModel.isConfigured {
                     ContentUnavailableView(
                         query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? "后端暂无换电站" : "没有匹配的换电站",
+                            ? "暂无已记录的换电站" : "没有匹配的换电站",
                         systemImage: "bolt.car",
                         description: Text("可按站点名称、ID、地址或运营方搜索。")
                     )
@@ -253,6 +255,12 @@ struct BackendStationPickerView: View {
                     }
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                }
+
+                if usingCache && !isLoading && !stations.isEmpty {
+                    Label("暂时无法联网，显示缓存站点", systemImage: "clock.arrow.circlepath")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
                 }
 
                 ForEach(stations) { station in
@@ -274,7 +282,7 @@ struct BackendStationPickerView: View {
                         .foregroundStyle(.red)
                 }
             }
-            .navigationTitle("从后端添加")
+            .navigationTitle("搜索换电站")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: "名称、站点 ID 或地址")
             .refreshable { await loadStations(debounce: false) }
@@ -333,33 +341,34 @@ struct BackendStationPickerView: View {
             return
         }
 
-        if debounce && !normalizedQuery.isEmpty {
-            do {
-                try await Task.sleep(for: .milliseconds(300))
-            } catch {
-                return
-            }
+        let key = normalizedQuery.lowercased()
+        let cached = searchCache[key] ?? (searchCache[""] ?? []).filter { station in
+            [station.stationName, station.stationID, station.stationAddress, station.operatorName]
+                .compactMap { $0 }.contains { $0.localizedCaseInsensitiveContains(key) }
         }
-        guard loadToken == token, !Task.isCancelled else { return }
+        stations = cached
+        usingCache = false
         isLoading = true
         errorMessage = nil
-        defer {
-            if loadToken == token { isLoading = false }
-        }
-
+        defer { if loadToken == token { isLoading = false } }
         do {
-            let result = try await vehicleViewModel.fetchSwapStations(
+            if debounce && !key.isEmpty {
+                try await Task.sleep(for: .milliseconds(330))
+            }
+            guard loadToken == token, !Task.isCancelled else { return }
+            let page = try await vehicleViewModel.fetchSwapStations(
                 search: normalizedQuery.isEmpty ? nil : normalizedQuery
             )
             guard loadToken == token, !Task.isCancelled else { return }
-            stations = result
-        } catch is CancellationError {
-            return
+            stations = page.items
+            usingCache = !key.isEmpty && page.source == "local"
+            searchCache[key] = page.items
         } catch {
-            guard loadToken == token, !Task.isCancelled else { return }
-            errorMessage = (error as? LocalizedError)?.errorDescription
-                ?? error.localizedDescription
-            stations = []
+            guard loadToken == token, !Task.isCancelled, !error.isTaskCancellation else { return }
+            usingCache = !cached.isEmpty
+            if cached.isEmpty {
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
         }
     }
 
@@ -421,6 +430,10 @@ struct NearbyStationsSheetView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var viewport: StationViewport?
+    @State private var mapRequest = UUID()
+    @State private var localPins: [String: NearbyStation] = [:]
+    @State private var mapUsesCache = false
     @State private var stationToSendToVehicle: NearbyStation?
 
     private var vehicleCoordinate: VehicleCoordinate? {
@@ -442,6 +455,12 @@ struct NearbyStationsSheetView: View {
                         if let vehicleCoordinate {
                             mapSection(vehicleCoordinate: vehicleCoordinate)
 
+                            if mapUsesCache {
+                                Label("地图服务暂时不可用，显示缓存站点", systemImage: "clock.arrow.circlepath")
+                                    .font(.footnote)
+                                    .foregroundStyle(.orange)
+                            }
+
                             if let selected = selectedStation {
                                 selectedStationCard(selected, from: vehicleCoordinate)
                             }
@@ -451,7 +470,7 @@ struct NearbyStationsSheetView: View {
                             } else if isLoading && stations.isEmpty {
                                 HStack {
                                     Spacer()
-                                    ProgressView("正在搜索车辆附近换电站…")
+                                    ProgressView("正在搜索地图范围内的换电站…")
                                     Spacer()
                                 }
                                 .nioCard(cornerRadius: 20, padding: 24)
@@ -506,8 +525,9 @@ struct NearbyStationsSheetView: View {
                     .accessibilityLabel("刷新附近换电站")
                 }
             }
-            .task {
-                await loadNearbyStations()
+            .task(id: viewport) {
+                guard viewport != nil else { return }
+                await loadNearbyStations(debounce: true)
             }
             .task(id: selectedStation?.stationID) {
                 guard let selected = selectedStation, let vehicleCoordinate else { return }
@@ -534,6 +554,46 @@ struct NearbyStationsSheetView: View {
     }
 
     private func mapSection(vehicleCoordinate: VehicleCoordinate) -> some View {
+        GeometryReader { geometry in
+            stationMap(vehicleCoordinate: vehicleCoordinate)
+                .onAppear {
+                    if viewport == nil { centerOnVehicle(vehicleCoordinate) }
+                }
+                .onMapCameraChange(frequency: .onEnd) { context in
+                    updateViewport(context.region, size: geometry.size)
+                }
+        }
+        .frame(height: 256)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(alignment: .topLeading) {
+            if isLoading || !stations.isEmpty {
+                Label(isLoading ? "正在更新站点…" : "视野内 \(stations.count) 座换电站", systemImage: "bolt.fill")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(12)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.3)) { centerOnVehicle(vehicleCoordinate) }
+            } label: {
+                Image(systemName: "location.fill.viewfinder")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AppPalette.blue)
+                    .frame(width: 38, height: 38)
+                    .background(.regularMaterial, in: Circle())
+                    .shadow(color: .black.opacity(0.16), radius: 5, y: 2)
+            }
+            .accessibilityLabel("回到车辆附近")
+            .padding(12)
+        }
+        .nioCard(cornerRadius: 24, padding: 10)
+    }
+
+    private func stationMap(vehicleCoordinate: VehicleCoordinate) -> some View {
         Map(position: $cameraPosition) {
             Annotation(
                 "当前车辆",
@@ -579,35 +639,6 @@ struct NearbyStationsSheetView: View {
             }
         }
         .mapStyle(.standard(elevation: .realistic))
-        .frame(height: 256)
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(alignment: .topLeading) {
-            if !stations.isEmpty {
-                Label("视野内 \(stations.count) 座换电站", systemImage: "bolt.fill")
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .background(.regularMaterial, in: Capsule())
-                    .padding(12)
-            }
-        }
-        .overlay(alignment: .bottomTrailing) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.3)) {
-                    cameraPosition = overviewCameraPosition(vehicleCoordinate: vehicleCoordinate)
-                }
-            } label: {
-                Image(systemName: "location.fill.viewfinder")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(AppPalette.blue)
-                    .frame(width: 38, height: 38)
-                    .background(.regularMaterial, in: Circle())
-                    .shadow(color: .black.opacity(0.16), radius: 5, y: 2)
-            }
-            .accessibilityLabel("显示全部附近换电站")
-            .padding(12)
-        }
-        .nioCard(cornerRadius: 24, padding: 10)
     }
 
     private func selectedStationCard(
@@ -625,7 +656,7 @@ struct NearbyStationsSheetView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                Text(String(format: "直线 %.1f km", station.straightLineDistanceKm))
+                Text(String(format: "距车 %.1f km", station.straightLineDistanceKm))
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(AppPalette.blue)
                     .padding(.horizontal, 10)
@@ -719,7 +750,7 @@ struct NearbyStationsSheetView: View {
     private var stationListCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("按直线距离排序", systemImage: "list.bullet")
+                Label("按距车直线距离排序", systemImage: "list.bullet")
                     .font(.headline)
                 Spacer()
                 Text("\(stations.count) 座")
@@ -796,53 +827,80 @@ struct NearbyStationsSheetView: View {
         }
     }
 
-    private func overviewCameraPosition(vehicleCoordinate: VehicleCoordinate) -> MapCameraPosition {
-        var coords = stations.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
-        coords.append(CLLocationCoordinate2D(latitude: vehicleCoordinate.latitude, longitude: vehicleCoordinate.longitude))
-        guard let first = coords.first else { return .automatic }
-        var minLat = first.latitude
-        var maxLat = first.latitude
-        var minLon = first.longitude
-        var maxLon = first.longitude
-        for coord in coords.dropFirst() {
-            minLat = min(minLat, coord.latitude)
-            maxLat = max(maxLat, coord.latitude)
-            minLon = min(minLon, coord.longitude)
-            maxLon = max(maxLon, coord.longitude)
-        }
-        return .region(MKCoordinateRegion(
-            center: CLLocationCoordinate2D(
-                latitude: (minLat + maxLat) / 2,
-                longitude: (minLon + maxLon) / 2
-            ),
-            span: MKCoordinateSpan(
-                latitudeDelta: max(maxLat - minLat, 0.02) * 1.35,
-                longitudeDelta: max(maxLon - minLon, 0.02) * 1.35
-            )
+    private func centerOnVehicle(_ vehicle: VehicleCoordinate) {
+        cameraPosition = .region(MKCoordinateRegion(
+            center: .init(latitude: vehicle.latitude, longitude: vehicle.longitude),
+            latitudinalMeters: 16000, longitudinalMeters: 16000
         ))
     }
 
-    private func loadNearbyStations() async {
-        guard let vehicleCoordinate, !isLoading else { return }
+    private func updateViewport(_ region: MKCoordinateRegion, size: CGSize) {
+        let lat = region.center.latitude, lon = region.center.longitude
+        let height = region.span.latitudeDelta, width = region.span.longitudeDelta
+        guard size.width > 0, size.height > 0, width.isFinite, height.isFinite,
+              width > 0, height > 0, CLLocationCoordinate2DIsValid(region.center) else { return }
+        let zoom = log2(360 * Double(size.width) / (256 * width))
+        guard zoom.isFinite else { return }
+        let next = StationViewport(
+            latitude: lat, longitude: lon,
+            latitudeDelta: min(180, height), longitudeDelta: min(360, width),
+            zoomLevel: Int(min(19, max(4, zoom.rounded()))),
+            screenRatio: Double(size.height / size.width)
+        )
+        if let old = viewport, old.zoomLevel == next.zoomLevel,
+           abs(old.latitude - lat) < height * 0.005,
+           abs(old.longitude - lon) < width * 0.005,
+           abs(old.latitudeDelta - height) < height * 0.005,
+           abs(old.longitudeDelta - width) < width * 0.005 { return }
+        mapRequest = UUID()
+        viewport = next
+    }
+
+    private func loadNearbyStations(debounce: Bool = false) async {
+        guard let vehicle = vehicleCoordinate, let area = viewport else { return }
+        let token = UUID()
+        mapRequest = token
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        mapUsesCache = false
+        defer { if mapRequest == token { isLoading = false } }
         do {
+            if debounce { try await Task.sleep(for: .milliseconds(350)) }
+            guard mapRequest == token, viewport == area, !Task.isCancelled else { return }
             let result = try await vehicleViewModel.fetchNearbyStations(
-                latitude: vehicleCoordinate.latitude,
-                longitude: vehicleCoordinate.longitude
+                latitude: vehicle.latitude, longitude: vehicle.longitude, viewport: area
             )
-            stations = result.stations
-            if selectedStationID == nil || !result.stations.contains(where: { $0.stationID == selectedStationID }) {
-                selectedStationID = result.stations.first?.stationID
-            }
-            cameraPosition = overviewCameraPosition(vehicleCoordinate: vehicleCoordinate)
+            guard mapRequest == token, viewport == area, !Task.isCancelled else { return }
+            for station in result.stations { localPins[station.stationID] = station }
+            mapUsesCache = result.source == "local"
+            showStations(result.stations, in: area, from: vehicle)
         } catch {
-            if !error.isTaskCancellation {
+            guard mapRequest == token, viewport == area, !Task.isCancelled, !error.isTaskCancellation else { return }
+            showStations(Array(localPins.values), in: area, from: vehicle)
+            if stations.isEmpty {
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            } else {
+                mapUsesCache = true
             }
         }
     }
+
+    private func showStations(_ pins: [NearbyStation], in area: StationViewport, from vehicle: VehicleCoordinate) {
+        let origin = CLLocation(latitude: vehicle.latitude, longitude: vehicle.longitude)
+        var visible: [NearbyStation] = []
+        for pin in pins {
+            guard abs(pin.latitude - area.latitude) <= area.latitudeDelta / 2,
+                  abs(pin.longitude - area.longitude) <= area.longitudeDelta / 2 else { continue }
+            let distance = origin.distance(from: CLLocation(latitude: pin.latitude, longitude: pin.longitude))
+            visible.append(NearbyStation(stationID: pin.stationID, name: pin.name,
+                latitude: pin.latitude, longitude: pin.longitude, straightLineDistanceKm: distance / 1000))
+        }
+        stations = visible.sorted { $0.straightLineDistanceKm < $1.straightLineDistanceKm }
+        if !stations.contains(where: { $0.stationID == selectedStationID }) {
+            selectedStationID = stations.first?.stationID
+        }
+    }
+
 
     private func loadEnergyEstimate(
         for station: NearbyStation,

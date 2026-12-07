@@ -1556,9 +1556,9 @@ final class VehicleViewModel: ObservableObject {
         return live
     }
 
-    func fetchSwapStations(search: String? = nil) async throws -> [SwapStation] {
+    func fetchSwapStations(search: String? = nil) async throws -> SwapStationPage {
         #if DEBUG
-        if isDesignPreview { return [] }
+        if isDesignPreview { return SwapStationPage(source: "preview", items: [], limit: 200, offset: 0) }
         #endif
         guard let configuration = try? settingsStore.configuration() else {
             throw BackendClientError.invalidBaseURL
@@ -1568,7 +1568,7 @@ final class VehicleViewModel: ObservableObject {
             .fetchSwapStations(limit: 200, search: search)
         guard revision == settingsRevision else { throw BackendClientError.configurationChanged }
         try Task.checkCancellation()
-        return page.items
+        return page
     }
 
     func fetchVehicleTripTrack(journeyID: String) async throws -> VehicleTripTrack {
@@ -1587,7 +1587,7 @@ final class VehicleViewModel: ObservableObject {
         return track
     }
 
-    func fetchNearbyStations(latitude: Double, longitude: Double) async throws -> NearbyStationResult {
+    func fetchNearbyStations(latitude: Double, longitude: Double, viewport: StationViewport? = nil) async throws -> NearbyStationResult {
         #if DEBUG
         if isDesignPreview {
             return NearbyStationResult(
@@ -1605,7 +1605,7 @@ final class VehicleViewModel: ObservableObject {
         }
         let revision = settingsRevision
         let result = try await client(for: configuration)
-            .fetchNearbyStations(latitude: latitude, longitude: longitude)
+            .fetchNearbyStations(latitude: latitude, longitude: longitude, viewport: viewport)
         guard revision == settingsRevision else { throw BackendClientError.configurationChanged }
         try Task.checkCancellation()
         return result

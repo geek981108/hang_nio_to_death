@@ -533,6 +533,7 @@ struct SwapStation: Decodable, Equatable, Identifiable, Sendable {
 }
 
 struct SwapStationPage: Decodable, Sendable {
+    let source: String?
     let items: [SwapStation]
     let limit: Int
     let offset: Int
