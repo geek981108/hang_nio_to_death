@@ -2341,6 +2341,21 @@ struct BackendClient: Sendable {
         try await stationReading(path: "api/v1/stations/nearest", preview: false)
     }
 
+    func setStationRegion(_ code: String) async throws {
+        guard code.utf8.count == 2, code.utf8.allSatisfy({ (48...57).contains($0) }) else {
+            throw BackendClientError.invalidResponse
+        }
+        var request = makeRequest(path: "api/v1/stations/directory-region")
+        request.httpMethod = "PUT"
+        request.timeoutInterval = 10
+        request.httpBody = Data(code.utf8)
+        request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, [201, 204].contains(http.statusCode) else {
+            throw BackendClientError.invalidResponse
+        }
+    }
+
     func fetchStationLiveDetails(id: String, preview: Bool = false) async throws -> NearestStationLive {
         guard id.hasPrefix("PS-NIO-"), (8...128).contains(id.utf8.count),
               id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95 })

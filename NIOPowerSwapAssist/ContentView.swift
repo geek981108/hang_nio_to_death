@@ -133,6 +133,7 @@ struct ContentView: View {
             if DesignPreviewMode.current != nil { return }
             #endif
             guard scenePhase == .active, selectedTab == .station else { return }
+            vehicleViewModel.stationRegion.update(vehicleViewModel)
             await refreshWithCurrentRequest(updateWidgetConfiguration: false)
             while !Task.isCancelled {
                 do {

@@ -402,6 +402,15 @@ enum DailyCheckInState: Equatable, Sendable {
 
 @MainActor
 final class VehicleViewModel: ObservableObject {
+    let stationRegion = StationRegionTracker()
+
+    func setStationRegion(_ code: String) async throws {
+        let configuration = try settingsStore.configuration()
+        let revision = settingsRevision
+        try await client(for: configuration).setStationRegion(code)
+        guard settingsRevision == revision else { throw BackendClientError.configurationChanged }
+    }
+
     @Published private(set) var dashboard: VehicleDashboard?
     @Published private(set) var vehicleProfile: VehicleProfile?
     @Published private(set) var vehicleImageData: Data?

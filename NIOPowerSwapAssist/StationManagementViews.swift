@@ -367,6 +367,169 @@ private struct StationMapBadge: View {
 }
 
 
+@MainActor
+final class StationRegionTracker: NSObject, ObservableObject, @preconcurrency CLLocationManagerDelegate {
+    static let preference = "prioritizeLocalStationRegion"
+    @Published private(set) var message = "未启用时按全国顺序更新"
+    @Published private(set) var needsRetry = false
+    private lazy var manager: CLLocationManager = {
+        let manager = CLLocationManager()
+        manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+        manager.delegate = self
+        return manager
+    }()
+    private let geocoder = CLGeocoder()
+    private weak var model: VehicleViewModel?
+    private var waiting = false
+    private var resolving = false
+    private var lastSuccess = Date.distantPast
+    private var syncing = false
+    private var lastAuthorization: CLAuthorizationStatus?
+    private var job: Task<Void, Never>?
+    private var generation = UUID()
+
+    static let provinces = [
+        "北京":"11", "天津":"12", "河北":"13", "山西":"14", "内蒙古":"15",
+        "辽宁":"21", "吉林":"22", "黑龙江":"23", "上海":"31", "江苏":"32",
+        "浙江":"33", "安徽":"34", "福建":"35", "江西":"36", "山东":"37",
+        "河南":"41", "湖北":"42", "湖南":"43", "广东":"44", "广西":"45",
+        "海南":"46", "重庆":"50", "四川":"51", "贵州":"52", "云南":"53",
+        "西藏":"54", "陕西":"61", "甘肃":"62", "青海":"63", "宁夏":"64", "新疆":"65"
+    ]
+
+    func update(_ model: VehicleViewModel, userInitiated: Bool = false) {
+        guard model.isConfigured else { return }
+        self.model = model
+        let enabled = UserDefaults.standard.object(forKey: Self.preference) as? Bool ?? true
+        if !enabled && !userInitiated { return }
+        if !userInitiated && (waiting || resolving || syncing) { return }
+        if enabled && !userInitiated && Date().timeIntervalSince(lastSuccess) < 1800 &&
+            manager.authorizationStatus == lastAuthorization { return }
+        generation = UUID()
+        job?.cancel()
+        geocoder.cancelGeocode()
+        manager.stopUpdatingLocation()
+        waiting = false
+        resolving = false
+        syncing = false
+        if !enabled {
+            lastSuccess = .distantPast
+            publish("00", message: "已恢复全国轮询")
+            return
+        }
+        message = "正在确认手机所在省份…"
+        waiting = true
+        if manager.authorizationStatus == .notDetermined {
+            manager.requestWhenInUseAuthorization()
+        } else {
+            startLocation()
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard manager.authorizationStatus != .notDetermined else { return }
+        if waiting { startLocation() }
+    }
+
+    private func startLocation() {
+        waiting = false
+        switch manager.authorizationStatus {
+        case .authorizedWhenInUse, .authorizedAlways:
+            resolving = true
+            manager.requestLocation()
+        default:
+            lastSuccess = .distantPast
+            publish("00", message: "未获得定位权限，按全国顺序更新")
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        guard resolving else { return }
+        resolving = false
+        message = "定位失败，可稍后重新定位"
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard resolving else { return }
+        resolving = false
+        guard let fix = locations.last, fix.horizontalAccuracy >= 0,
+              abs(fix.timestamp.timeIntervalSinceNow) < 600 else {
+            message = "位置暂不可用，请重新定位"
+            return
+        }
+        let token = generation
+        syncing = true
+        job = Task {
+            do {
+                let placemarks = try await geocoder.reverseGeocodeLocation(fix, preferredLocale: Locale(identifier: "zh_CN"))
+                guard !Task.isCancelled, generation == token else { return }
+                guard let area = placemarks.first?.administrativeArea,
+                      let (name, code) = Self.provinces.first(where: { area.hasPrefix($0.key) }) else {
+                    publish("00", message: "未识别到支持的省份，按全国顺序更新")
+                    return
+                }
+                publish(code, message: "优先更新\(name) · 其他地区继续轮询")
+            } catch {
+                if !Task.isCancelled && generation == token {
+                    syncing = false
+                    message = "暂时无法确定省份，请重新定位"
+                }
+            }
+        }
+    }
+
+    private func publish(_ code: String, message success: String) {
+        guard let model else { return }
+        let token = generation
+        needsRetry = false
+        message = "正在同步目录偏好…"
+        syncing = true
+        job = Task {
+            defer { if generation == token { syncing = false } }
+            do {
+                try await model.setStationRegion(code)
+                guard !Task.isCancelled, generation == token else { return }
+                lastSuccess = Date()
+                lastAuthorization = manager.authorizationStatus
+                message = success
+            } catch {
+                if !Task.isCancelled && generation == token {
+                    needsRetry = true
+                    message = "后端未确认更新，原优先设置最长保留 24 小时"
+                }
+            }
+        }
+    }
+}
+
+
+private struct StationRegionPreference: View {
+    @ObservedObject var tracker: StationRegionTracker
+    let model: VehicleViewModel
+    @AppStorage(StationRegionTracker.preference) private var enabled = true
+
+    var body: some View {
+        Section {
+            Toggle("优先更新所在省份", isOn: $enabled)
+                .onChange(of: enabled) { _, _ in
+                    tracker.update(model, userInitiated: true)
+                }
+            HStack {
+                Text(tracker.message).font(.footnote).foregroundStyle(.secondary)
+                Spacer()
+                if enabled || tracker.needsRetry {
+                    Button(enabled ? "重新定位" : "重试") {
+                        tracker.update(model, userInitiated: true)
+                    }
+                    .font(.footnote).buttonStyle(.borderless)
+                }
+            }
+        } footer: {
+            Text("开启后，进入换电站时使用手机大致位置。由系统识别省份，只向换电站后端发送省级代码。优先设置 24 小时后失效。")
+        }
+    }
+}
+
 struct BackendStationPickerView: View {
     @Environment(\.managedObjectContext) private var viewContext
     @FetchRequest(
@@ -417,6 +580,7 @@ struct BackendStationPickerView: View {
                     Label("请先在换电站页面右上角配置后端。", systemImage: "server.rack")
                         .foregroundStyle(.secondary)
                 } else if term.isEmpty {
+                    StationRegionPreference(tracker: vehicleViewModel.stationRegion, model: vehicleViewModel)
                     Section {
                         ContentUnavailableView("搜索换电站", systemImage: "magnifyingglass",
                             description: Text("输入城市、区县、站名、地址或站点 ID。名称匹配在本机完成，可见站点自动查询实况。"))
@@ -490,6 +654,7 @@ struct BackendStationPickerView: View {
             .onChange(of: query) { _, _ in clearSupplement() }
             .refreshable { await sync(force: true) }
             .task {
+                vehicleViewModel.stationRegion.update(vehicleViewModel)
                 directory = vehicleViewModel.cachedDirectory()
                 revision = UUID()
                 await sync(force: false)
