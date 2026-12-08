@@ -34,6 +34,7 @@ struct ContentView: View {
     @State private var showingBackendSettings = false
     @State private var pendingAppleTVEndpoint: TVPairingEndpoint?
     @State private var showingSwapOrderConfirmation = false
+    @State private var pendingSwapStationID: String?
     @State private var selectedTab: AppTab = .vehicle
     @State private var didInitialLoad = false
     @State private var failureToast: APIErrorNotice?
@@ -200,7 +201,9 @@ struct ContentView: View {
         .alert("创建真实换电订单", isPresented: $showingSwapOrderConfirmation) {
             Button("取消", role: .cancel) {}
             Button("确认下单", role: .destructive) {
-                guard viewModel.allowsSwap, let stationID = selectedStationID else { return }
+                guard viewModel.allowsSwap, let stationID = selectedStationID,
+                      viewModel.stationServiceState?.live?.stationID == stationID,
+                      pendingSwapStationID == stationID else { return }
                 Task { _ = try? await vehicleViewModel.createSwapOrder(stationID: stationID) }
             }
         } message: {
@@ -254,7 +257,9 @@ struct ContentView: View {
             AppPalette.canvas.ignoresSafeArea()
             ScrollView {
                 LazyVStack(spacing: 22) {
-                    stationHeader
+                    TimelineView(.periodic(from: .now, by: 5)) { _ in
+                        stationHeader
+                    }
 
                     if let outcome = vehicleViewModel.lastSwapOrderOutcome,
                        outcome.orderID != dismissedSwapOrderID {
@@ -471,7 +476,10 @@ struct ContentView: View {
                 Spacer(minLength: 0)
             }
 
-            if !viewModel.batteries.isEmpty {
+            if !viewModel.batteries.isEmpty, !viewModel.isStale,
+               viewModel.stationServiceState?.allowsSwap == true,
+               viewModel.visibleBatteries.allSatisfy({ $0.status != .unknown }),
+               !viewModel.visibleBatteries.isEmpty || !viewModel.batteries.contains(where: { $0.batteryType == "容量未知" }) {
                 HStack(alignment: .bottom) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("\(viewModel.readyCount)")
@@ -491,17 +499,33 @@ struct ContentView: View {
                         .padding(.bottom, 6)
                 }
             }
+            else if !viewModel.isStale, viewModel.stationServiceState?.allowsSwap == true {
+                Text(viewModel.stationServiceState?.live?.breakdown ?? "可用电池未知")
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.84))
+            }
             if let lastUpdated = viewModel.lastUpdated {
-                Text("更新于 \(lastUpdated.formatted(date: .omitted, time: .shortened))")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.58))
+                VStack(alignment: .leading, spacing: 8) {
+                    if let live = viewModel.stationServiceState?.live {
+                        HStack(spacing: 12) {
+                            Label(viewModel.isStale ? "已过期" : live.title,
+                                  systemImage: viewModel.isStale ? "clock.arrow.circlepath" : "bolt.circle.fill")
+                            Text(live.queueText)
+                            if let nav = live.navigationText { Text(nav) }
+                        }
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(viewModel.isStale ? Color.orange : Color.white)
+                    }
+                    Text((viewModel.isStale ? "数据已过期 · 上次更新 " : "更新于 ") + lastUpdated.formatted(date: .omitted, time: .standard))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(viewModel.isStale ? Color.orange : .white.opacity(0.68))
+                }
             } else {
                 Text("选择站点，查看电池与实时费率")
                     .font(.caption).foregroundStyle(.white.opacity(0.62))
             }
             if let state = viewModel.stationServiceState, !state.allowsSwap {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label(state.statusText ?? "暂不可换电", systemImage: "wrench.and.screwdriver.fill")
+                    Label(state.unavailableLabel, systemImage: "wrench.and.screwdriver.fill")
                         .font(.subheadline.weight(.semibold))
                     if let notification = state.notification, !notification.isEmpty {
                         Text(notification)
@@ -516,6 +540,7 @@ struct ContentView: View {
             Button {
                 stationFeedbackTick += 1
                 if vehicleViewModel.isVehicleControlConfigured {
+                    pendingSwapStationID = selectedStationID
                     showingSwapOrderConfirmation = true
                 } else {
                     showingBackendSettings = true
@@ -528,7 +553,7 @@ struct ContentView: View {
                         Image(systemName: "bolt.fill")
                     }
                     Text(!viewModel.allowsSwap
-                         ? (viewModel.stationServiceState?.statusText ?? "暂不可换电")
+                         ? viewModel.unavailableLabel
                          : (vehicleViewModel.isVehicleControlConfigured ? "发起换电" : "配置车控 Key"))
                         .fontWeight(.semibold)
                 }
@@ -661,9 +686,9 @@ struct ContentView: View {
             .padding(.top, 40)
         } else if let state = viewModel.stationServiceState, !state.allowsSwap {
             ContentUnavailableView(
-                state.statusText ?? "暂不可换电",
+                state.unavailableLabel,
                 systemImage: "wrench.and.screwdriver",
-                description: Text(state.notification ?? "该站点当前暂停换电服务，请稍后再试。")
+                description: Text(state.notification ?? (state.isScannable == nil && state.statusText == nil ? "暂时无法确认运营状态，请刷新后再试。" : "该站点当前暂停换电服务，请稍后再试。"))
             )
             .padding(.top, 40)
         } else if viewModel.errorMessage == nil {
@@ -751,7 +776,7 @@ struct ContentView: View {
         // a captured request when that backend reports an error.
         if vehicleViewModel.isConfigured, let stationID {
             let resolvedName = displayName ?? stationID
-            let token = viewModel.beginExternalRefresh(name: resolvedName)
+            let token = viewModel.beginExternalRefresh(name: resolvedName, stationID: stationID)
             do {
                 let live = try await vehicleViewModel.fetchStationLive(id: stationID)
                 guard !usesNearestStation, viewModel.isExternalRefreshActive(token) else { return }

@@ -184,6 +184,189 @@ struct SavedRequestsView: View {
     }
 }
 
+
+@MainActor
+private final class StationLiveBoard: ObservableObject {
+    @Published private(set) var records: [String: StationLiveSummary] = [:]
+    @Published private(set) var failed = Set<String>()
+    @Published private(set) var refreshing = Set<String>()
+    private var visible = Set<String>()
+    private var firstVisible = [String: Date]()
+    private var retry = [String: Date]()
+    private var active = [String: Task<Void, Never>]()
+    private var owner = UUID()
+    private var nextExpiration = Date.distantFuture
+    var pins = [String]()
+    var mapVisible = false
+    var focus: String?
+    var detailVisible = false
+
+    func row(_ id: String, visible shown: Bool) {
+        if shown {
+            if visible.insert(id).inserted { firstVisible[id] = Date() }
+        } else {
+            visible.remove(id)
+            firstVisible[id] = nil
+        }
+    }
+
+    private func stop() {
+        active.values.forEach { $0.cancel() }
+        active.removeAll()
+        refreshing.removeAll()
+    }
+
+    func run(_ model: VehicleViewModel) async {
+        let current = UUID()
+        owner = current
+        stop()
+        defer { if current == owner { stop() } }
+        while !Task.isCancelled && current == owner {
+            let now = Date()
+            if now >= nextExpiration {
+                nextExpiration = records.values.lazy.map { $0.observed.addingTimeInterval(90) }
+                    .filter { $0 > now }.min() ?? .distantFuture
+                objectWillChange.send()
+            }
+            let rows = visible.filter { now.timeIntervalSince(firstVisible[$0] ?? now) > 0.30 }.sorted()
+            let desired = ((mapVisible || detailVisible) ? [focus].compactMap { $0 } : []) + rows + (mapVisible ? pins : [])
+            for id in Array(active.keys) where !desired.contains(id) && !refreshing.contains(id) {
+                active.removeValue(forKey: id)?.cancel()
+            }
+            for id in desired where active.count < 3 {
+                if active[id] != nil || (retry[id] ?? .distantPast) > now { continue }
+                if let record = records[id], now.timeIntervalSince(record.observed) < 45 && !failed.contains(id) { continue }
+                start(id, model: model, direct: false)
+            }
+            if records.count > 180, records.values.contains(where: { $0.expired(at: now) && !desired.contains($0.stationID) }) {
+                let keep = Set(desired).union(active.keys)
+                records = records.filter { keep.contains($0.key) || now.timeIntervalSince($0.value.observed) < 90 }
+                failed = failed.intersection(keep)
+                retry = retry.filter { $0.value > now }
+            }
+            do { try await Task.sleep(for: .milliseconds(420)) } catch { return }
+        }
+    }
+
+    func refresh(_ id: String, model: VehicleViewModel) {
+        guard !refreshing.contains(id) else { return }
+        for prev in Array(refreshing) {
+            active.removeValue(forKey: prev)?.cancel()
+            refreshing.remove(prev)
+        }
+        active.removeValue(forKey: id)?.cancel()
+        if active.count >= 3, let other = active.keys.first { active.removeValue(forKey: other)?.cancel() }
+        refreshing.insert(id)
+        start(id, model: model, direct: true)
+    }
+
+    private func start(_ id: String, model: VehicleViewModel, direct: Bool) {
+        active[id] = Task { [weak self] in
+            do {
+                let live = try await model.fetchStationLive(id: id, preview: !direct)
+                guard !Task.isCancelled, let self else { return }
+                records[id] = live.summary()
+                nextExpiration = min(nextExpiration, live.observedAt.addingTimeInterval(90))
+                failed.remove(id)
+                retry[id] = Date().addingTimeInterval(3)
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                failed.insert(id)
+                retry[id] = Date().addingTimeInterval(30)
+            }
+            self?.active[id] = nil
+            self?.refreshing.remove(id)
+        }
+    }
+}
+
+private extension StationLiveSummary.Service {
+    var tint: Color {
+        switch self {
+        case .open: return .green
+        case .busy: return .orange
+        case .closed: return .red
+        case .unknown: return .gray
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .open: return "bolt.fill"
+        case .busy: return "clock.fill"
+        case .closed: return "wrench.fill"
+        case .unknown: return "questionmark"
+        }
+    }
+}
+
+private struct StationStatusLine: View {
+    let live: StationLiveSummary?
+    let failed: Bool
+    var expanded = false
+    var refreshing = false
+
+    var body: some View {
+        if let live {
+            let stale = failed || live.expired(at: Date())
+            let color = stale ? Color.secondary : live.service.tint
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Label(stale ? "已过期" : live.title, systemImage: stale ? "clock.arrow.circlepath" : live.service.symbol)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(color)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(color.opacity(0.12), in: Capsule())
+                    Text(live.queueText)
+                    if expanded, let nav = live.navigationText { Text(nav) }
+                    if refreshing { ProgressView().controlSize(.mini) }
+                }
+                if live.service != .closed {
+                    Text(live.breakdown).lineLimit(expanded ? nil : 2).fixedSize(horizontal: false, vertical: true)
+                }
+                if expanded, let notice = live.notice, !notice.isEmpty {
+                    Text(notice).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+                if stale || expanded {
+                    Text((stale ? "上次数据 · " : "更新于 ") + live.observed.formatted(date: .omitted, time: .standard))
+                        .font(.caption2).foregroundStyle(stale ? Color.orange : Color.secondary)
+                }
+            }
+            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        } else {
+            Label(failed ? "状态未知 · 暂时无法更新" : "正在查询实况…", systemImage: failed ? "questionmark.circle" : "clock")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct StationMapBadge: View {
+    let live: StationLiveSummary?
+    let selected: Bool
+    let failed: Bool
+    var body: some View {
+        let stale = failed || live?.expired(at: Date()) == true
+        let state: StationLiveSummary.Service = stale ? .unknown : (live?.service ?? .unknown)
+        HStack(spacing: 3) {
+            Image(systemName: stale ? "clock.arrow.circlepath" : state.symbol)
+            if let live, !stale, state == .open || state == .busy {
+                Text("\(live.ready.map(String.init) ?? "–")可换")
+                Text("排\(live.queue.map(String.init) ?? "–")")
+            } else if selected || state == .closed {
+                Text(stale ? (live == nil ? "未知" : "已过期") : (live?.title ?? "查询中"))
+                    .lineLimit(1)
+            }
+        }
+        .font(.system(size: selected ? 12 : 10, weight: .bold).monospacedDigit())
+        .foregroundStyle(.white).padding(.horizontal, selected ? 9 : 6).frame(minHeight: selected ? 32 : 25)
+        .background(state.tint.gradient, in: Capsule())
+        .overlay(Capsule().stroke(.white, lineWidth: selected ? 2.5 : 1.5))
+        .shadow(color: Color.black.opacity(0.2), radius: selected ? 5 : 2)
+        .fixedSize()
+        .accessibilityLabel(stale ? "状态未知" : (live.map { "\($0.title)，\($0.breakdown)，\($0.queueText)" } ?? "实况未加载"))
+    }
+}
+
+
 struct BackendStationPickerView: View {
     @Environment(\.managedObjectContext) private var viewContext
     @FetchRequest(
@@ -196,6 +379,8 @@ struct BackendStationPickerView: View {
     let templateRequest: InfoRequest?
     let onAdded: (InfoRequest, String, String) -> Void
 
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var board = StationLiveBoard()
     @State private var query = ""
     @State private var directory = StationDirectory()
     @State private var matches: [StationDirectoryItem] = []
@@ -234,7 +419,7 @@ struct BackendStationPickerView: View {
                 } else if term.isEmpty {
                     Section {
                         ContentUnavailableView("搜索换电站", systemImage: "magnifyingglass",
-                            description: Text("输入城市、区县、站名、地址或站点 ID。输入时只查本机，按搜索键可联网补查。"))
+                            description: Text("输入城市、区县、站名、地址或站点 ID。名称匹配在本机完成，可见站点自动查询实况。"))
                     }
                 } else {
                     Section {
@@ -261,7 +446,10 @@ struct BackendStationPickerView: View {
                                     stationRow(station, isSaved: savedIDs.contains(station.stationID))
                                 }
                                 .foregroundStyle(.primary)
-                                .disabled(savedIDs.contains(station.stationID))
+                                .onScrollVisibilityChange(threshold: 0.15) { visible in
+                                    board.row(station.id, visible: visible)
+                                }
+                                .onDisappear { board.row(station.id, visible: false) }
                             }
                         }
                     }
@@ -280,7 +468,7 @@ struct BackendStationPickerView: View {
                         }
                         .font(.footnote).foregroundStyle(.secondary)
                     } footer: {
-                        Text("目录可能不全。选择站点后再获取电池、排队和费率信息。")
+                        Text("目录可能不全。实况按需更新，选中站点后重新查询。")
                     }
                 }
             }
@@ -293,6 +481,10 @@ struct BackendStationPickerView: View {
                 guard !Task.isCancelled, q == term, version == revision else { return }
                 matches = found
                 matchedTerm = q
+            }
+            .task(id: scenePhase) {
+                guard scenePhase == .active else { return }
+                await board.run(vehicleViewModel)
             }
             .onSubmit(of: .search) { supplement() }
             .onChange(of: query) { _, _ in clearSupplement() }
@@ -369,9 +561,10 @@ struct BackendStationPickerView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(station.stationName)
                     .font(.headline)
-                Text(station.stationID)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                StationStatusLine(live: board.records[station.id], failed: board.failed.contains(station.id))
+                if term.lowercased().hasPrefix("ps-") || station.stationAddress == nil {
+                    Text(station.stationID).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                }
                 if let address = station.stationAddress, !address.isEmpty {
                     Text(address)
                         .font(.caption)
@@ -397,6 +590,15 @@ struct BackendStationPickerView: View {
 
     private func add(_ station: StationDirectoryItem) {
         do {
+            if let item = savedStations.first(where: {
+                ($0.stationID ?? NIOSwapRequestSigner.stationID(from: $0.url)) == station.stationID
+            }) {
+                savedStations.forEach { $0.selected = ($0 == item) }
+                try viewContext.save()
+                onAdded(InfoRequest(url: item.url, headers: item.headers), item.name ?? station.stationName, station.stationID)
+                isPresented = false
+                return
+            }
             // The backend queries saved stations itself, so a captured request is
             // only needed when there is no backend to ask.
             let request: InfoRequest
@@ -445,6 +647,8 @@ struct NearbyStationsSheetView: View {
     let templateRequest: InfoRequest?
     let onStationSelected: (InfoRequest, String, String) -> Void
 
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var board = StationLiveBoard()
     @State private var stations: [NearbyStation] = []
     @State private var selectedStationID: String?
     @State private var energyEstimates: [String: StraightLineEnergyEstimate] = [:]
@@ -477,13 +681,14 @@ struct NearbyStationsSheetView: View {
                     VStack(spacing: 16) {
                         if let vehicleCoordinate {
                             mapSection(vehicleCoordinate: vehicleCoordinate)
+                                .onScrollVisibilityChange(threshold: 0.1) { board.mapVisible = $0 }
 
                             if mapUsesCache {
                                 Label("地图服务暂时不可用，显示缓存站点", systemImage: "clock.arrow.circlepath")
                                     .font(.footnote)
                                     .foregroundStyle(.orange)
                             } else if !stations.isEmpty {
-                                Text("已合并本机目录，站点运营情况以实时查询为准。")
+                                Text("已合并本机目录 · 绿为营业，橙为排队，红为停运，灰为待确认。")
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
 
@@ -557,11 +762,16 @@ struct NearbyStationsSheetView: View {
                     mergeDirectory(updated)
                 }
             }
+            .task(id: scenePhase) {
+                guard scenePhase == .active else { return }
+                await board.run(vehicleViewModel)
+            }
             .task(id: viewport) {
                 guard viewport != nil else { return }
                 await loadNearbyStations(debounce: true)
             }
             .task(id: selectedStation?.stationID) {
+                board.focus = selectedStation?.id
                 guard let selected = selectedStation, let vehicleCoordinate else { return }
                 await loadEnergyEstimate(for: selected, from: vehicleCoordinate)
             }
@@ -655,16 +865,8 @@ struct NearbyStationsSheetView: View {
                     Button {
                         selectStation(station, centerOnMap: true)
                     } label: {
-                        Image(systemName: "bolt.car.fill")
-                            .font(.system(size: isSelected ? 14 : 11, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(isSelected ? 9 : 7)
-                            .background(
-                                isSelected ? AppPalette.green : AppPalette.blue,
-                                in: Circle()
-                            )
-                            .overlay(Circle().stroke(.white, lineWidth: isSelected ? 2.5 : 1.8))
-                            .shadow(radius: isSelected ? 5 : 2.5)
+                        StationMapBadge(live: board.records[station.id], selected: isSelected,
+                                        failed: board.failed.contains(station.id))
                     }
                     .buttonStyle(.plain)
                 }
@@ -694,6 +896,19 @@ struct NearbyStationsSheetView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(AppPalette.blue.opacity(0.12), in: Capsule())
+            }
+
+            HStack(spacing: 8) {
+                StationStatusLine(live: board.records[station.id], failed: board.failed.contains(station.id),
+                                  expanded: true, refreshing: board.refreshing.contains(station.id))
+                    .onScrollVisibilityChange(threshold: 0.1) { board.detailVisible = $0 }
+                    .onDisappear { board.detailVisible = false }
+                Spacer(minLength: 0)
+                Button { board.refresh(station.id, model: vehicleViewModel) } label: {
+                    Image(systemName: "arrow.clockwise").frame(width: 36, height: 36)
+                }
+                .accessibilityLabel("刷新本站实况")
+                .disabled(board.refreshing.contains(station.id))
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -780,7 +995,7 @@ struct NearbyStationsSheetView: View {
     }
 
     private var stationListCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        LazyVStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("按距车直线距离排序", systemImage: "list.bullet")
                     .font(.headline)
@@ -804,15 +1019,7 @@ struct NearbyStationsSheetView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
-                            if let estimate = energyEstimates[station.stationID]?.estimatedEnergyForStraightLineKWh {
-                                Text(String(format: "直线约耗电 %.2f kWh", estimate))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(AppPalette.green)
-                            } else {
-                                Text(station.stationID)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
+                            StationStatusLine(live: board.records[station.id], failed: board.failed.contains(station.id))
                         }
                         Spacer(minLength: 8)
                         Text(String(format: "%.1f km", station.straightLineDistanceKm))
@@ -826,6 +1033,8 @@ struct NearbyStationsSheetView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .onScrollVisibilityChange(threshold: 0.15) { board.row(station.id, visible: $0) }
+                .onDisappear { board.row(station.id, visible: false) }
             }
         }
         .nioCard(cornerRadius: 22, padding: 18)
@@ -849,6 +1058,7 @@ struct NearbyStationsSheetView: View {
 
     private func selectStation(_ station: NearbyStation, centerOnMap: Bool) {
         selectedStationID = station.stationID
+        board.refresh(station.id, model: vehicleViewModel)
         if centerOnMap {
             withAnimation(.easeInOut(duration: 0.3)) {
                 cameraPosition = .region(MKCoordinateRegion(
@@ -908,6 +1118,7 @@ struct NearbyStationsSheetView: View {
         isLoading = true
         errorMessage = nil
         mapUsesCache = false
+        if !debounce, let selectedStation { board.refresh(selectedStation.id, model: vehicleViewModel) }
         defer { if mapRequest == token { isLoading = false } }
         do {
             showStations(Array(localPins.values), in: area, from: vehicle)
@@ -946,6 +1157,12 @@ struct NearbyStationsSheetView: View {
                 latitude: pin.latitude, longitude: pin.longitude, straightLineDistanceKm: distance / 1000))
         }
         stations = visible.sorted { $0.straightLineDistanceKm < $1.straightLineDistanceKm }
+        func centerDistance(_ s: NearbyStation) -> Double {
+            let y = (s.latitude - area.latitude) / max(area.latitudeDelta, 0.000001)
+            let x = (s.longitude - area.longitude) / max(area.longitudeDelta, 0.000001)
+            return x * x + y * y
+        }
+        board.pins = stations.sorted { centerDistance($0) < centerDistance($1) }.prefix(12).map(\.id)
         if !stations.contains(where: { $0.stationID == selectedStationID }) {
             selectedStationID = stations.first?.stationID
         }

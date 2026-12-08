@@ -1546,12 +1546,12 @@ final class VehicleViewModel: ObservableObject {
 
     /// Live data of a saved station, queried by the backend instead of the
     /// app replaying a captured request (whose token expires).
-    func fetchStationLive(id: String) async throws -> NearestStationLive {
+    func fetchStationLive(id: String, preview: Bool = false) async throws -> NearestStationLive {
         guard let configuration = try? settingsStore.configuration() else {
             throw BackendClientError.invalidBaseURL
         }
         let revision = settingsRevision
-        let live = try await client(for: configuration).fetchStationLiveDetails(id: id)
+        let live = try await client(for: configuration).fetchStationLiveDetails(id: id, preview: preview)
         guard revision == settingsRevision else { throw BackendClientError.configurationChanged }
         try Task.checkCancellation()
         return live
