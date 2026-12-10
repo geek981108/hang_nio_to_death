@@ -13,6 +13,10 @@ use crate::config::ConfigError;
 
 pub(crate) const NIO_APP_ORIGIN: &str = "https://app.nio.com";
 pub(crate) const NIO_STATUS_ORIGIN: &str = "https://icar.nio.com";
+pub(crate) const NIO_CONTROL_ORIGIN: &str = "https://icar.nio.com:4430";
+pub(crate) const NIO_CONTROL_LEAF_SHA256: &str =
+    "4dc4fd9558e3aa8932934e40539515066852b0930375d4bfb2fd18132527d673";
+pub(crate) const NIO_PIN_ENCRYPTION_PATH: &str = "/acc/2/get_encryption";
 pub(crate) const NIO_GATEWAY_ORIGIN: &str = "https://gateway-front-external.nio.com";
 pub(crate) const NIO_SIGNING_SALT: &str = "2bc9b00fdcf8f7ded6d77afdd7077e79";
 // Protocol constants used by the upstream encrypted payloads, not account credentials.
@@ -31,6 +35,11 @@ pub(crate) const NIO_VEHICLE_USER_AGENT: &str =
 
 pub(crate) const ONVO_APP_ORIGIN: &str = "https://app-alps.nio.com";
 pub(crate) const ONVO_STATUS_ORIGIN: &str = "https://icar.onvo.cn";
+pub(crate) const ONVO_CONTROL_ORIGIN: &str = "https://icar.onvo.cn:4430";
+// Leaf certificate SHA-256 fingerprint for `icar.onvo.cn:4430` (EC secp256r1, 2024-04 -> 2044-04).
+pub(crate) const ONVO_CONTROL_LEAF_SHA256: &str =
+    "8f3be6596a031a3eb3a356ffd1cf4adeca45ef9756130d1420d6745251b21a2c";
+pub(crate) const ONVO_PIN_ENCRYPTION_PATH: &str = "/api/1/sec/poseidon/account/get_encryption";
 pub(crate) const ONVO_SWITCH_CARS_PATH: &str = "/api/1/poseidon/switch/cars";
 pub(crate) const ONVO_STATION_PATH_PREFIX: &str = "/alps/app/bff/map/resources/v1/swap/";
 pub(crate) const ONVO_NEARBY_AROUND_PATH: &str =
@@ -111,6 +120,10 @@ pub struct BrandProfile {
     pub brand: Brand,
     pub app_origin: String,
     pub status_origin: String,
+    pub control_origin: String,
+    pub control_leaf_sha256: String,
+    pub pin_encryption_origin: Option<String>,
+    pub pin_encryption_path: String,
     pub switch_cars_origin: Option<String>,
     pub gateway_origin: String,
     pub signing_salt: String,
@@ -148,6 +161,10 @@ impl BrandProfile {
             brand: Brand::Nio,
             app_origin: NIO_APP_ORIGIN.to_owned(),
             status_origin: NIO_STATUS_ORIGIN.to_owned(),
+            control_origin: NIO_CONTROL_ORIGIN.to_owned(),
+            control_leaf_sha256: NIO_CONTROL_LEAF_SHA256.to_owned(),
+            pin_encryption_origin: None,
+            pin_encryption_path: NIO_PIN_ENCRYPTION_PATH.to_owned(),
             switch_cars_origin: None,
             gateway_origin: NIO_GATEWAY_ORIGIN.to_owned(),
             signing_salt: NIO_SIGNING_SALT.to_owned(),
@@ -179,6 +196,10 @@ impl BrandProfile {
             brand: Brand::Onvo,
             app_origin: ONVO_APP_ORIGIN.to_owned(),
             status_origin: ONVO_STATUS_ORIGIN.to_owned(),
+            control_origin: ONVO_CONTROL_ORIGIN.to_owned(),
+            control_leaf_sha256: ONVO_CONTROL_LEAF_SHA256.to_owned(),
+            pin_encryption_origin: None,
+            pin_encryption_path: ONVO_PIN_ENCRYPTION_PATH.to_owned(),
             switch_cars_origin: None,
             gateway_origin: NIO_GATEWAY_ORIGIN.to_owned(),
             signing_salt: signing_salt.into(),
@@ -244,6 +265,19 @@ impl BrandProfile {
         }
         if let Some(raw) = non_empty("NIO_STATUS_ORIGIN") {
             profile.status_origin = parse_https_origin("NIO_STATUS_ORIGIN", &raw)?;
+        }
+        if let Some(raw) = non_empty("NIO_CONTROL_ORIGIN") {
+            profile.control_origin = parse_https_origin("NIO_CONTROL_ORIGIN", &raw)?;
+        }
+        if let Some(raw) = non_empty("NIO_CONTROL_LEAF_SHA256") {
+            profile.control_leaf_sha256 = parse_sha256_hex("NIO_CONTROL_LEAF_SHA256", &raw)?;
+        }
+        if let Some(raw) = non_empty("NIO_PIN_ENCRYPTION_ORIGIN") {
+            profile.pin_encryption_origin =
+                Some(parse_https_origin("NIO_PIN_ENCRYPTION_ORIGIN", &raw)?);
+        }
+        if let Some(raw) = non_empty("NIO_PIN_ENCRYPTION_PATH") {
+            profile.pin_encryption_path = parse_api_path("NIO_PIN_ENCRYPTION_PATH", &raw)?;
         }
         if let Some(raw) = non_empty("NIO_SWITCH_CARS_ORIGIN") {
             profile.switch_cars_origin = Some(parse_https_origin("NIO_SWITCH_CARS_ORIGIN", &raw)?);
@@ -378,6 +412,51 @@ impl BrandProfile {
             .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
     }
 
+    pub fn control_host_port(&self) -> Option<(String, u16)> {
+        parse_host_port(&self.control_origin)
+    }
+
+    pub fn pin_encryption_origin(&self) -> &str {
+        self.pin_encryption_origin
+            .as_deref()
+            .unwrap_or(match self.brand {
+                Brand::Nio => &self.app_origin,
+                Brand::Onvo => &self.control_origin,
+            })
+    }
+
+    pub fn control_tls_target_from_lookup(
+        non_empty: &impl Fn(&str) -> Option<String>,
+    ) -> Result<(String, u16, String), ConfigError> {
+        let brand = match non_empty("NIO_BRAND") {
+            Some(raw) => Brand::parse(&raw).ok_or_else(|| ConfigError::Invalid {
+                name: "NIO_BRAND",
+                message: "use nio or onvo".to_owned(),
+            })?,
+            None => Brand::Nio,
+        };
+        let default_origin = match brand {
+            Brand::Nio => NIO_CONTROL_ORIGIN,
+            Brand::Onvo => ONVO_CONTROL_ORIGIN,
+        };
+        let origin = match non_empty("NIO_CONTROL_ORIGIN") {
+            Some(raw) => parse_https_origin("NIO_CONTROL_ORIGIN", &raw)?,
+            None => default_origin.to_owned(),
+        };
+        let (host, port) = parse_host_port(&origin).ok_or_else(|| ConfigError::Invalid {
+            name: "NIO_CONTROL_ORIGIN",
+            message: "must contain a valid host and port".to_owned(),
+        })?;
+        let leaf_sha256 = match non_empty("NIO_CONTROL_LEAF_SHA256") {
+            Some(raw) => parse_sha256_hex("NIO_CONTROL_LEAF_SHA256", &raw)?,
+            None => match brand {
+                Brand::Nio => NIO_CONTROL_LEAF_SHA256.to_owned(),
+                Brand::Onvo => ONVO_CONTROL_LEAF_SHA256.to_owned(),
+            },
+        };
+        Ok((host, port, leaf_sha256))
+    }
+
     pub fn widget_info_url(&self) -> String {
         format!("{}{}", self.app_origin, self.widget_info_path)
     }
@@ -495,6 +574,23 @@ fn validate_signing_salt(raw: String) -> Result<String, ConfigError> {
         });
     }
     Ok(raw)
+}
+
+fn parse_host_port(origin: &str) -> Option<(String, u16)> {
+    let url = Url::parse(origin).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port_or_known_default().unwrap_or(443);
+    Some((host, port))
+}
+
+fn parse_sha256_hex(name: &'static str, raw: &str) -> Result<String, ConfigError> {
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ConfigError::Invalid {
+            name,
+            message: "must be 64 hexadecimal characters".to_owned(),
+        });
+    }
+    Ok(raw.to_ascii_lowercase())
 }
 
 fn parse_https_origin(name: &'static str, raw: &str) -> Result<String, ConfigError> {
@@ -835,5 +931,69 @@ mod tests {
         .unwrap();
         assert_eq!(&overridden.response_aes_key, b"0123456789abcdef");
         assert_eq!(&overridden.response_aes_iv, b"fedcba9876543210");
+    }
+
+    #[test]
+    fn control_tls_and_pin_encryption_defaults_and_overrides() {
+        let nio = BrandProfile::nio();
+        assert_eq!(nio.control_origin, "https://icar.nio.com:4430");
+        assert_eq!(nio.control_leaf_sha256, NIO_CONTROL_LEAF_SHA256);
+        assert_eq!(
+            nio.control_host_port(),
+            Some(("icar.nio.com".to_owned(), 4430))
+        );
+        assert_eq!(nio.pin_encryption_origin(), "https://app.nio.com");
+        assert_eq!(nio.pin_encryption_path, "/acc/2/get_encryption");
+
+        let onvo = BrandProfile::from_lookup(&lookup_from(&[
+            ("NIO_BRAND", "onvo"),
+            ("NIO_SIGNING_SALT", "onvo-salt"),
+        ]))
+        .unwrap();
+        assert_eq!(onvo.control_origin, "https://icar.onvo.cn:4430");
+        assert_eq!(onvo.control_leaf_sha256, ONVO_CONTROL_LEAF_SHA256);
+        assert_eq!(
+            onvo.control_host_port(),
+            Some(("icar.onvo.cn".to_owned(), 4430))
+        );
+        assert_eq!(onvo.pin_encryption_origin(), "https://icar.onvo.cn:4430");
+        assert_eq!(
+            onvo.pin_encryption_path,
+            "/api/1/sec/poseidon/account/get_encryption"
+        );
+
+        let custom_hex = "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899";
+        let custom = BrandProfile::from_lookup(&lookup_from(&[
+            ("NIO_BRAND", "onvo"),
+            ("NIO_SIGNING_SALT", "onvo-salt"),
+            ("NIO_CONTROL_ORIGIN", "https://custom-tsp.example.com:8443"),
+            ("NIO_CONTROL_LEAF_SHA256", custom_hex),
+            ("NIO_PIN_ENCRYPTION_ORIGIN", "https://app-alps.nio.com"),
+            ("NIO_PIN_ENCRYPTION_PATH", "/custom/pin/key"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            custom.control_host_port(),
+            Some(("custom-tsp.example.com".to_owned(), 8443))
+        );
+        assert_eq!(custom.control_leaf_sha256, custom_hex.to_ascii_lowercase());
+        assert_eq!(custom.pin_encryption_origin(), "https://app-alps.nio.com");
+        assert_eq!(custom.pin_encryption_path, "/custom/pin/key");
+
+        assert!(matches!(
+            BrandProfile::from_lookup(&lookup_from(&[("NIO_CONTROL_LEAF_SHA256", "not-64-hex")])),
+            Err(ConfigError::Invalid {
+                name: "NIO_CONTROL_LEAF_SHA256",
+                ..
+            })
+        ));
+
+        // Works for verify-bootstrap without requiring NIO_SIGNING_SALT.
+        let (host, port, leaf) =
+            BrandProfile::control_tls_target_from_lookup(&lookup_from(&[("NIO_BRAND", "onvo")]))
+                .unwrap();
+        assert_eq!(host, "icar.onvo.cn");
+        assert_eq!(port, 4430);
+        assert_eq!(leaf, ONVO_CONTROL_LEAF_SHA256);
     }
 }
