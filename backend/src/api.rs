@@ -904,6 +904,10 @@ async fn vehicle_action(
             ControlError::PinUnavailable => {
                 (StatusCode::SERVICE_UNAVAILABLE, "vehicle_pin_unavailable")
             }
+            ControlError::ApiNotAccessible => {
+                (StatusCode::FORBIDDEN, "vehicle_action_not_accessible")
+            }
+            ControlError::SignatureFailed => (StatusCode::BAD_GATEWAY, "vehicle_signature_failed"),
             ControlError::UnsafeState => (StatusCode::CONFLICT, "vehicle_state_unsafe"),
             ControlError::NotVerified => (StatusCode::CONFLICT, "vehicle_action_unverified"),
             _ => (StatusCode::BAD_GATEWAY, "vehicle_action_failed"),
