@@ -24,6 +24,7 @@ use sha2::{Digest as _, Sha256};
 use webpki::EndEntityCert;
 
 use crate::{
+    brand::{Brand, BrandProfile},
     config::VehicleConfig,
     pin_secret,
     vehicle_control::{
@@ -31,8 +32,6 @@ use crate::{
     },
 };
 
-// ONVO mTLS issuance endpoint (`tsp-alps.nio.com:4430`) and leaf pinning are deferred to P3.
-const ICAR_ORIGIN: &str = "https://icar.nio.com:4430";
 const ISSUE_PATH: &str = "/api/1/sec/mobile/user_device_cert";
 const MAX_FILE: u64 = 1024 * 1024;
 const MAX_RESPONSE: usize = 1024 * 1024;
@@ -136,8 +135,21 @@ pub async fn verify_bootstrap_cli(args: &[String]) -> Result<(), IssueError> {
         "bootstrap private key is missing or too large",
     )?;
     let ca = read_bounded(&options.server_ca, "server CA is missing or too large")?;
-    let config = pem_tls_config(load_roots(&ca)?, &cert, &key)?;
-    verify_pinned_icar_leaf(config)
+    let (host, port, leaf_sha256) = BrandProfile::control_tls_target_from_lookup(&|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
+    .map_err(|_| IssueError::InvalidInput("control TLS configuration is invalid"))?;
+    let config = pem_tls_config(
+        load_roots(&ca)?,
+        &cert,
+        &key,
+        host.clone(),
+        leaf_sha256.clone(),
+    )?;
+    verify_pinned_icar_leaf(config, &host, port, &leaf_sha256)
         .await
         .map_err(|_| IssueError::TlsPreflight)?;
     println!(
@@ -252,6 +264,8 @@ fn pem_tls_config(
     roots: RootCertStore,
     cert_pem: &[u8],
     key_pem: &[u8],
+    expected_host: String,
+    expected_leaf_sha256: String,
 ) -> Result<Arc<ClientConfig>, IssueError> {
     let certs = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
@@ -261,7 +275,7 @@ fn pem_tls_config(
     }
     let key = PrivateKeyDer::from_pem_slice(key_pem)
         .map_err(|_| IssueError::InvalidInput("client private key is invalid"))?;
-    let config = pinned_icar_tls_config(roots, certs, key)
+    let config = pinned_icar_tls_config(roots, certs, key, expected_host, expected_leaf_sha256)
         .map_err(|_| IssueError::InvalidInput("client identity is invalid"))?;
     Ok(Arc::new(config))
 }
@@ -274,7 +288,17 @@ impl IssuerHttp {
         ca_pem: &[u8],
     ) -> Result<Self, IssueError> {
         let roots = load_roots(ca_pem)?;
-        let tls = pem_tls_config(roots.clone(), cert_pem, key_pem)?;
+        let (control_host, _) = profile
+            .brand
+            .control_host_port()
+            .ok_or(IssueError::InvalidInput("control origin host is invalid"))?;
+        let tls = pem_tls_config(
+            roots.clone(),
+            cert_pem,
+            key_pem,
+            control_host,
+            profile.brand.control_leaf_sha256.clone(),
+        )?;
         let user_agent = profile.brand.issuer_user_agent(&profile.app_version);
         let icar = Client::builder()
             .timeout(Duration::from_secs(20))
@@ -298,7 +322,18 @@ impl IssuerHttp {
     }
 
     fn tls_config(&self, cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<ClientConfig>, IssueError> {
-        pem_tls_config(self.roots.clone(), cert_pem, key_pem)
+        let (control_host, _) = self
+            .profile
+            .brand
+            .control_host_port()
+            .ok_or(IssueError::InvalidInput("control origin host is invalid"))?;
+        pem_tls_config(
+            self.roots.clone(),
+            cert_pem,
+            key_pem,
+            control_host,
+            self.profile.brand.control_leaf_sha256.clone(),
+        )
     }
 
     async fn request(
@@ -320,7 +355,7 @@ impl IssuerHttp {
             form,
         )
         .map_err(|_| IssueError::InvalidInput("request could not be signed"))?;
-        let client = if origin == ICAR_ORIGIN {
+        let client = if origin == self.profile.brand.control_origin {
             &self.icar
         } else {
             &self.app
@@ -583,25 +618,41 @@ pub async fn run_cli(args: &[String], profile: Option<VehicleConfig>) -> Result<
     )?;
     let ca = read_bounded(&options.server_ca, "server CA is missing or too large")?;
     let issuer = IssuerHttp::new(profile, &bootstrap_cert, &bootstrap_key, &ca)?;
+    let (control_host, control_port) = issuer
+        .profile
+        .brand
+        .control_host_port()
+        .ok_or(IssueError::InvalidInput("control origin host is invalid"))?;
+    let control_origin = issuer.profile.brand.control_origin.clone();
+    let control_leaf_sha256 = issuer.profile.brand.control_leaf_sha256.clone();
     let bootstrap_tls = issuer.tls_config(&bootstrap_cert, &bootstrap_key)?;
     confirm()?;
-    verify_pinned_icar_leaf(bootstrap_tls)
-        .await
-        .map_err(|_| IssueError::TlsPreflight)?;
-    let mut nonce_bytes = [0u8; 32];
-    OsRng
-        .try_fill_bytes(&mut nonce_bytes)
-        .map_err(|_| IssueError::InvalidInput("secure randomness unavailable"))?;
-    let nonce = nonce_bytes
-        .iter()
-        .map(|byte| char::from(b'A' + byte % 26))
-        .collect::<String>();
+    verify_pinned_icar_leaf(
+        bootstrap_tls,
+        &control_host,
+        control_port,
+        &control_leaf_sha256,
+    )
+    .await
+    .map_err(|_| IssueError::TlsPreflight)?;
+    let mut key_query = Vec::new();
+    if issuer.profile.brand.brand == Brand::Nio {
+        let mut nonce_bytes = [0u8; 32];
+        OsRng
+            .try_fill_bytes(&mut nonce_bytes)
+            .map_err(|_| IssueError::InvalidInput("secure randomness unavailable"))?;
+        let nonce = nonce_bytes
+            .iter()
+            .map(|byte| char::from(b'A' + byte % 26))
+            .collect::<String>();
+        key_query.push(("nonce".into(), nonce));
+    }
     let key_payload = issuer
         .request(
             Method::GET,
-            &issuer.profile.brand.app_origin,
-            "/acc/2/get_encryption",
-            &[("nonce".into(), nonce)],
+            issuer.profile.brand.pin_encryption_origin(),
+            &issuer.profile.brand.pin_encryption_path,
+            &key_query,
             None,
             &[],
         )
@@ -636,7 +687,7 @@ pub async fn run_cli(args: &[String], profile: Option<VehicleConfig>) -> Result<
     let response = issuer
         .request(
             Method::POST,
-            ICAR_ORIGIN,
+            &control_origin,
             ISSUE_PATH,
             &[],
             Some(&form),
@@ -661,24 +712,29 @@ pub async fn run_cli(args: &[String], profile: Option<VehicleConfig>) -> Result<
         &ca,
     )?;
     let new_tls = new_issuer.tls_config(&certificate_bundle, private_pem.as_bytes())?;
-    verify_pinned_icar_leaf(new_tls)
+    verify_pinned_icar_leaf(new_tls, &control_host, control_port, &control_leaf_sha256)
         .await
         .map_err(|_| IssueError::PostIssueVerification)?;
     let path = format!(
         "/api/2/rvs/vehicle/{}/status",
         quote(&new_issuer.profile.vehicle_id)
     );
+    let status_headers: &[(&str, &str)] = if new_issuer.profile.brand.brand == Brand::Nio {
+        &[
+            ("widget_family", "accessoryCircular"),
+            ("widget_identifier", "widget.small.watch.nio.guardian"),
+        ]
+    } else {
+        &[]
+    };
     new_issuer
         .request(
             Method::GET,
-            ICAR_ORIGIN,
+            &control_origin,
             &path,
             &[("field".into(), "offcar_mode_status".into())],
             None,
-            &[
-                ("widget_family", "accessoryCircular"),
-                ("widget_identifier", "widget.small.watch.nio.guardian"),
-            ],
+            status_headers,
         )
         .await
         .map_err(|_| IssueError::PostIssueVerification)?;

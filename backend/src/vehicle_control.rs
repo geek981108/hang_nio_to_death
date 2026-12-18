@@ -5,7 +5,6 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE},
 };
-use md5::{Digest as _, Md5};
 use rand::{RngCore, rngs::OsRng};
 use reqwest::{Client, Method, redirect::Policy};
 use rsa::{BigUint, RsaPublicKey, pkcs8::DecodePublicKey, traits::PublicKeyParts};
@@ -19,7 +18,7 @@ use rustls::{
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use std::{
     env, fmt, fs,
     path::{Path, PathBuf},
@@ -36,7 +35,7 @@ use tokio_rustls::TlsConnector;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::{config::VehicleConfig, pin_secret};
+use crate::{brand::Brand, config::VehicleConfig, pin_secret};
 
 const PIN_SALTS: [&str; 10] = [
     "2976ae25f6b04f719f351e2fd890fa50",
@@ -134,6 +133,10 @@ pub enum ControlError {
     Transport,
     #[error("upstream vehicle response was rejected (HTTP {0})")]
     Http(u16),
+    #[error("upstream vehicle API is not accessible for this account or vehicle")]
+    ApiNotAccessible,
+    #[error("upstream vehicle request signature was rejected")]
+    SignatureFailed,
     #[error("upstream vehicle response was invalid")]
     InvalidResponse,
     #[error("upstream vehicle command was not explicitly accepted")]
@@ -181,20 +184,19 @@ pub struct ActionOutcome {
     pub mirrors: Option<&'static str>,
 }
 
-// ONVO mTLS control endpoint (`tsp-alps.nio.com:4430`) and leaf pinning are deferred to P3.
-const CONTROL_ORIGIN: &str = "https://icar.nio.com:4430";
-const CONTROL_LEAF_SHA256: &str =
-    "4dc4fd9558e3aa8932934e40539515066852b0930375d4bfb2fd18132527d673";
 const MAX_PEM: u64 = 1024 * 1024;
 const MAX_RESPONSE: usize = 1024 * 1024;
 
-/// The fixed NIO leaf has no SAN. Accept that one exact leaf only after
-/// validating its CA chain, validity and serverAuth usage. TLS handshake
-/// signatures are still checked by rustls; no other hostname bypass exists.
+/// The fixed NIO/ONVO gateway leaf may lack SAN (NIO) or lack intermediate CA
+/// certs in the TLS handshake (ONVO). Accept the configured leaf only after
+/// validating its hostname, SHA-256 leaf pin, CA trust anchor chain, validity,
+/// and TLS handshake signatures.
 #[derive(Debug)]
 struct PinnedIcarVerifier {
     roots: RootCertStore,
     algorithms: WebPkiSupportedAlgorithms,
+    expected_host: String,
+    expected_leaf_sha256: String,
 }
 
 impl ServerCertVerifier for PinnedIcarVerifier {
@@ -206,8 +208,8 @@ impl ServerCertVerifier for PinnedIcarVerifier {
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
-        if !matches!(server_name, ServerName::DnsName(name) if name.as_ref() == "icar.nio.com")
-            || format!("{:x}", Sha256::digest(leaf.as_ref())) != CONTROL_LEAF_SHA256
+        if !matches!(server_name, ServerName::DnsName(name) if name.as_ref().eq_ignore_ascii_case(&self.expected_host))
+            || format!("{:x}", Sha256::digest(leaf.as_ref())) != self.expected_leaf_sha256
         {
             return Err(TlsError::InvalidCertificate(
                 rustls::CertificateError::NotValidForName,
@@ -251,9 +253,16 @@ pub(crate) fn pinned_icar_tls_config(
     roots: RootCertStore,
     certs: Vec<CertificateDer<'static>>,
     private: PrivateKeyDer<'static>,
+    expected_host: String,
+    expected_leaf_sha256: String,
 ) -> Result<ClientConfig, TlsError> {
     let algorithms = default_provider().signature_verification_algorithms;
-    let verifier = Arc::new(PinnedIcarVerifier { roots, algorithms });
+    let verifier = Arc::new(PinnedIcarVerifier {
+        roots,
+        algorithms,
+        expected_host,
+        expected_leaf_sha256,
+    });
     ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(verifier)
@@ -311,8 +320,21 @@ impl ControlRuntime {
         }
         let private = PrivateKeyDer::from_pem_slice(&key_pem)
             .map_err(|_| ControlError::InvalidConfig("client private key is invalid"))?;
-        let tls = pinned_icar_tls_config(roots, certs, private)
-            .map_err(|_| ControlError::InvalidConfig("mTLS identity is invalid"))?;
+        let (control_host, _) =
+            profile
+                .brand
+                .control_host_port()
+                .ok_or(ControlError::InvalidConfig(
+                    "control origin host is invalid",
+                ))?;
+        let tls = pinned_icar_tls_config(
+            roots,
+            certs,
+            private,
+            control_host,
+            profile.brand.control_leaf_sha256.clone(),
+        )
+        .map_err(|_| ControlError::InvalidConfig("mTLS identity is invalid"))?;
         let vehicle_http = Client::builder()
             .timeout(Duration::from_secs(20))
             .redirect(Policy::none())
@@ -398,15 +420,15 @@ fn require_owner_only(_path: &Path) -> Result<(), ControlError> {
 
 pub(crate) async fn verify_pinned_icar_leaf(
     tls_config: Arc<ClientConfig>,
+    host: &str,
+    port: u16,
+    expected_leaf_sha256: &str,
 ) -> Result<(), ControlError> {
-    let tcp = timeout(
-        Duration::from_secs(20),
-        TcpStream::connect(("icar.nio.com", 4430)),
-    )
-    .await
-    .map_err(|_| ControlError::TlsPreflight)?
-    .map_err(|_| ControlError::TlsPreflight)?;
-    let server = ServerName::try_from("icar.nio.com").map_err(|_| ControlError::TlsPreflight)?;
+    let tcp = timeout(Duration::from_secs(20), TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| ControlError::TlsPreflight)?
+        .map_err(|_| ControlError::TlsPreflight)?;
+    let server = ServerName::try_from(host.to_owned()).map_err(|_| ControlError::TlsPreflight)?;
     let tls = timeout(
         Duration::from_secs(20),
         TlsConnector::from(tls_config).connect(server, tcp),
@@ -424,7 +446,7 @@ pub(crate) async fn verify_pinned_icar_leaf(
         .and_then(|certs| certs.first())
         .ok_or(ControlError::TlsPreflight)?;
     let digest = Sha256::digest(leaf.as_ref());
-    if format!("{digest:x}") != CONTROL_LEAF_SHA256 {
+    if format!("{digest:x}") != expected_leaf_sha256 {
         return Err(ControlError::TlsPreflight);
     }
     Ok(())
@@ -461,7 +483,7 @@ impl ControlClient {
             extra_query,
             form,
         )?;
-        let client = if origin == CONTROL_ORIGIN {
+        let client = if origin == self.profile.brand.control_origin {
             &self.vehicle_http
         } else {
             &self.app_http
@@ -491,11 +513,19 @@ impl ControlClient {
             body.extend_from_slice(&chunk);
         }
         if !status.is_success() {
+            if let Ok(payload) = serde_json::from_slice::<Value>(&body)
+                && let Some(err) = classify_upstream_error(&payload)
+            {
+                return Err(err);
+            }
             return Err(ControlError::Http(status.as_u16()));
         }
         let payload: Value =
             serde_json::from_slice(&body).map_err(|_| ControlError::InvalidResponse)?;
         if !business_success(&payload) {
+            if let Some(err) = classify_upstream_error(&payload) {
+                return Err(err);
+            }
             return Err(ControlError::InvalidResponse);
         }
         Ok(payload)
@@ -508,7 +538,7 @@ impl ControlClient {
         );
         self.request(
             Method::GET,
-            CONTROL_ORIGIN,
+            &self.profile.brand.control_origin,
             &path,
             &[("field".into(), field.into())],
             None,
@@ -525,7 +555,7 @@ impl ControlClient {
         Ok(())
     }
 
-    async fn e2e_type(&self) -> Result<i64, ControlError> {
+    async fn verify_e2e_compatibility(&self) -> Result<(), ControlError> {
         let payload = self
             .request(
                 Method::GET,
@@ -536,36 +566,11 @@ impl ControlClient {
                 &[],
             )
             .await?;
-        let mut matches = Vec::new();
-        fn walk(value: &Value, vehicle_id: &str, matches: &mut Vec<i64>) {
-            match value {
-                Value::Object(map) => {
-                    if map
-                        .get("vehicle_profile")
-                        .and_then(|entry| entry.get("vehicle_id"))
-                        .and_then(Value::as_str)
-                        == Some(vehicle_id)
-                        && let Some(mode) = map.get("e2e_type").and_then(Value::as_i64)
-                    {
-                        matches.push(mode);
-                    }
-                    for child in map.values() {
-                        walk(child, vehicle_id, matches);
-                    }
-                }
-                Value::Array(items) => {
-                    for child in items {
-                        walk(child, vehicle_id, matches);
-                    }
-                }
-                _ => {}
-            }
-        }
-        walk(&payload, &self.profile.vehicle_id, &mut matches);
-        match matches.as_slice() {
-            [mode] => Ok(*mode),
-            _ => Err(ControlError::UnsafeState),
-        }
+        verify_e2e_compatibility_payload(
+            self.profile.brand.brand,
+            &payload,
+            &self.profile.vehicle_id,
+        )
     }
 
     async fn door_state(&self) -> Result<(i64, bool), ControlError> {
@@ -620,20 +625,24 @@ impl ControlClient {
     }
 
     async fn pin_key(&self) -> Result<(String, String), ControlError> {
-        let mut bytes = [0u8; 32];
-        OsRng
-            .try_fill_bytes(&mut bytes)
-            .map_err(|_| ControlError::Encryption)?;
-        let nonce = bytes
-            .iter()
-            .map(|byte| char::from(b'A' + byte % 26))
-            .collect::<String>();
+        let mut query = Vec::new();
+        if self.profile.brand.brand == Brand::Nio {
+            let mut bytes = [0u8; 32];
+            OsRng
+                .try_fill_bytes(&mut bytes)
+                .map_err(|_| ControlError::Encryption)?;
+            let nonce = bytes
+                .iter()
+                .map(|byte| char::from(b'A' + byte % 26))
+                .collect::<String>();
+            query.push(("nonce".into(), nonce));
+        }
         let payload = self
             .request(
                 Method::GET,
-                &self.profile.brand.app_origin,
-                "/acc/2/get_encryption",
-                &[("nonce".into(), nonce)],
+                self.profile.brand.pin_encryption_origin(),
+                &self.profile.brand.pin_encryption_path,
+                &query,
                 None,
                 &[],
             )
@@ -667,7 +676,7 @@ impl ControlClient {
         let payload = self
             .request(
                 Method::POST,
-                CONTROL_ORIGIN,
+                &self.profile.brand.control_origin,
                 &plan.path,
                 &plan.query,
                 plan.form.as_deref(),
@@ -758,17 +767,17 @@ impl ControlClient {
             VehicleAction::UnlockStart | VehicleAction::Lock
         );
         let door_state = if checked_door_action {
-            let (e2e, (), doors) =
-                tokio::try_join!(self.e2e_type(), self.require_parked(), self.door_state())?;
-            if e2e != 0 {
-                return Err(ControlError::UnsafeState);
-            }
+            let ((), (), doors) = tokio::try_join!(
+                self.verify_e2e_compatibility(),
+                self.require_parked(),
+                self.door_state()
+            )?;
             Some(doors)
         } else {
             None
         };
-        if input.action == VehicleAction::UnlockDoors && self.e2e_type().await? != 0 {
-            return Err(ControlError::UnsafeState);
+        if input.action == VehicleAction::UnlockDoors {
+            self.verify_e2e_compatibility().await?;
         }
         if !checked_door_action && input.action.requires_parked() {
             self.require_parked().await?;
@@ -933,6 +942,96 @@ fn status_value(payload: &Value, key: &str) -> Option<Option<String>> {
         [Value::String(value)] => Some(Some(value.clone())),
         [Value::Number(value)] => Some(Some(value.to_string())),
         [_] | [_, ..] => Some(None),
+    }
+}
+
+fn classify_upstream_error(payload: &Value) -> Option<ControlError> {
+    let code = status_value(payload, "result_code")??
+        .trim()
+        .to_ascii_lowercase();
+    match code.as_str() {
+        "api_not_accessible" => Some(ControlError::ApiNotAccessible),
+        "sign_failed" => Some(ControlError::SignatureFailed),
+        _ => None,
+    }
+}
+
+fn verify_e2e_compatibility_payload(
+    brand: Brand,
+    payload: &Value,
+    vehicle_id: &str,
+) -> Result<(), ControlError> {
+    if brand == Brand::Nio {
+        let mut matches = Vec::new();
+        fn walk_nio(value: &Value, vehicle_id: &str, matches: &mut Vec<i64>) {
+            match value {
+                Value::Object(map) => {
+                    if map
+                        .get("vehicle_profile")
+                        .and_then(|entry| entry.get("vehicle_id"))
+                        .and_then(Value::as_str)
+                        == Some(vehicle_id)
+                    {
+                        if let Some(mode) = map.get("e2e_type").and_then(Value::as_i64) {
+                            matches.push(mode);
+                        }
+                    } else {
+                        for child in map.values() {
+                            walk_nio(child, vehicle_id, matches);
+                        }
+                    }
+                }
+                Value::Array(items) => {
+                    for child in items {
+                        walk_nio(child, vehicle_id, matches);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk_nio(payload, vehicle_id, &mut matches);
+        return match matches.as_slice() {
+            [0] => Ok(()),
+            _ => Err(ControlError::UnsafeState),
+        };
+    }
+
+    // ONVO uses Poseidon flat car entries where `dk_cert_mode = "ecc"` replaces `e2e_type`.
+    // Require an unambiguous car match, and if `e2e_type` is present it must still be 0.
+    let mut matches: Vec<Option<i64>> = Vec::new();
+    fn walk_onvo(value: &Value, vehicle_id: &str, matches: &mut Vec<Option<i64>>) {
+        match value {
+            Value::Object(map) => {
+                let top_match = map.get("vehicle_id").and_then(Value::as_str) == Some(vehicle_id);
+                let nested_match = map
+                    .get("vehicle_profile")
+                    .and_then(|entry| entry.get("vehicle_id"))
+                    .and_then(Value::as_str)
+                    == Some(vehicle_id);
+                if top_match || nested_match {
+                    let mode = match map.get("e2e_type") {
+                        None | Some(Value::Null) => None,
+                        Some(other) => Some(other.as_i64().unwrap_or(-1)),
+                    };
+                    matches.push(mode);
+                } else {
+                    for child in map.values() {
+                        walk_onvo(child, vehicle_id, matches);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    walk_onvo(child, vehicle_id, matches);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk_onvo(payload, vehicle_id, &mut matches);
+    match matches.as_slice() {
+        [None] | [Some(0)] => Ok(()),
+        _ => Err(ControlError::UnsafeState),
     }
 }
 
@@ -1144,6 +1243,11 @@ fn signed_url_with_token(
         ("device_id".into(), config.device_id.clone()),
     ];
     pairs.extend_from_slice(extra_query);
+    if let Some((key, value)) = config.brand.sign_hash_type.query_param()
+        && !pairs.iter().any(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        pairs.push((key.into(), value.into()));
+    }
     let encoded = pairs
         .iter()
         .map(|(key, value)| format!("{}={}", quote(key), quote(value)))
@@ -1166,7 +1270,7 @@ fn signed_url_with_token(
         config.brand.signing_salt,
         bearer_token
     );
-    let sign = format!("{:x}", Md5::digest(material.as_bytes()));
+    let sign = config.brand.sign_hash_type.digest_hex(&material);
     let mut url = Url::parse(&format!("{origin}{path}")).map_err(|_| ControlError::InvalidUrl)?;
     // The wire query is separately encoded by Url, but the signature is over
     // Python/Android-style RFC 3986 encoded key-value pairs above.
@@ -1541,5 +1645,155 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         assert_eq!(&block[separator + 1..], expected.as_bytes());
+    }
+
+    fn onvo_profile() -> VehicleConfig {
+        VehicleConfig {
+            bearer_token: "onvo-test-token".into(),
+            account_id: None,
+            vehicle_id: "onvo-veh-1".into(),
+            device_id: "onvo-dev-1".into(),
+            app_id: "101549".into(),
+            app_version: "2.10.0".into(),
+            region: "cn".into(),
+            language: "zh-CN".into(),
+            vin_code: None,
+            brand: crate::brand::BrandProfile::onvo_base("onvo-test-salt"),
+        }
+    }
+
+    #[test]
+    fn onvo_signature_uses_sha256_hash_type_and_includes_form_and_bearer() {
+        let onvo = onvo_profile();
+        let plan = build_command(
+            VehicleAction::AcOn,
+            &onvo.vehicle_id,
+            &onvo.device_id,
+            None,
+            None,
+            Some(22.0),
+            Some(1),
+        )
+        .unwrap();
+        let signed = signed_url(
+            &onvo.brand.control_origin,
+            "POST",
+            &plan.path,
+            &onvo,
+            1_700_000_000,
+            &plan.query,
+            plan.form.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            signed.origin().ascii_serialization(),
+            "https://icar.onvo.cn:4430"
+        );
+        let pairs: std::collections::HashMap<_, _> = signed.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("hash_type").map(String::as_str), Some("sha256"));
+        let canonical = [
+            "app_id=101549",
+            "app_ver=2.10.0",
+            "device_id=onvo-dev-1",
+            "device_id=onvo-dev-1",
+            "hash_type=sha256",
+            "lang=zh-CN",
+            "operation_confirmed=false",
+            "recirculation=1",
+            "region=cn",
+            "temperature=22",
+            "timestamp=1700000000",
+        ]
+        .join("&");
+        let material = format!(
+            "POST/api/1/vehicle/onvo-veh-1/command/turn_on_air_conditioner?{canonical}onvo-test-saltBearer onvo-test-token"
+        );
+        let expected_sig = format!("{:x}", Sha256::digest(material.as_bytes()));
+        assert_eq!(pairs.get("sign"), Some(&expected_sig));
+    }
+
+    #[test]
+    fn e2e_compatibility_keeps_nio_strict_and_accepts_onvo_ecc_flat_switch_cars() {
+        let nio_ok = serde_json::json!({"data":{"cars":[{"e2e_type":0,"vehicle_profile":{"vehicle_id":"v"}}]}});
+        assert!(verify_e2e_compatibility_payload(Brand::Nio, &nio_ok, "v").is_ok());
+
+        let nio_bad = serde_json::json!({"data":{"cars":[{"e2e_type":1,"vehicle_profile":{"vehicle_id":"v"}}]}});
+        assert!(matches!(
+            verify_e2e_compatibility_payload(Brand::Nio, &nio_bad, "v"),
+            Err(ControlError::UnsafeState)
+        ));
+
+        let nio_missing =
+            serde_json::json!({"data":{"cars":[{"vehicle_profile":{"vehicle_id":"v"}}]}});
+        assert!(matches!(
+            verify_e2e_compatibility_payload(Brand::Nio, &nio_missing, "v"),
+            Err(ControlError::UnsafeState)
+        ));
+
+        let onvo_flat = serde_json::json!({
+            "result_code": "success",
+            "data": [{
+                "vehicle_id": "onvo-veh-1",
+                "model_type": "L90",
+                "dk_cert_mode": "ecc",
+                "new_cert_modes": ["ecc_v2"]
+            }]
+        });
+        assert!(verify_e2e_compatibility_payload(Brand::Onvo, &onvo_flat, "onvo-veh-1").is_ok());
+        assert!(matches!(
+            verify_e2e_compatibility_payload(Brand::Onvo, &onvo_flat, "other-veh"),
+            Err(ControlError::UnsafeState)
+        ));
+
+        let onvo_with_bad_e2e = serde_json::json!({
+            "data": [{"vehicle_id": "onvo-veh-1", "e2e_type": 1}]
+        });
+        assert!(matches!(
+            verify_e2e_compatibility_payload(Brand::Onvo, &onvo_with_bad_e2e, "onvo-veh-1"),
+            Err(ControlError::UnsafeState)
+        ));
+    }
+
+    #[test]
+    fn onvo_status_and_command_payloads_match_control_parsers() {
+        let exterior = serde_json::json!({
+            "result_code": "success",
+            "data": {"vehicle_id": "onvo-veh-1", "exterior_status": {"vehicle_state": 2}}
+        });
+        assert_eq!(unique_i64(&exterior, "vehicle_state"), Some(2));
+
+        let door = serde_json::json!({
+            "result_code": "success",
+            "data": {"vehicle_id": "onvo-veh-1", "door_status": {"vehicle_lock_status": 1, "door_ajar_front_left_status": 1}}
+        });
+        assert_eq!(unique_i64(&door, "vehicle_lock_status"), Some(1));
+
+        let window = serde_json::json!({
+            "result_code": "success",
+            "data": {"vehicle_id": "onvo-veh-1", "window_status": {"mirr_frnt_le_sts": 1, "mirr_frnt_ri_sts": 1}}
+        });
+        assert_eq!(unique_i64(&window, "mirr_frnt_le_sts"), Some(1));
+
+        let hvac = serde_json::json!({
+            "result_code": "success",
+            "data": {"vehicle_id": "onvo-veh-1", "hvac_status": {"air_conditioner_on": false}}
+        });
+        assert_eq!(unique_bool(&hvac, "air_conditioner_on"), Some(false));
+
+        let cmd = serde_json::json!({
+            "result_code": "success",
+            "data": {"command_id": "1000374424252", "status": "running", "command_type": "rvs_set_doorlock"}
+        });
+        assert!(business_success(&cmd));
+        assert!(command_accepted(&cmd));
+
+        assert!(matches!(
+            classify_upstream_error(&serde_json::json!({"result_code": "api_not_accessible"})),
+            Some(ControlError::ApiNotAccessible)
+        ));
+        assert!(matches!(
+            classify_upstream_error(&serde_json::json!({"result_code": "sign_failed"})),
+            Some(ControlError::SignatureFailed)
+        ));
     }
 }
