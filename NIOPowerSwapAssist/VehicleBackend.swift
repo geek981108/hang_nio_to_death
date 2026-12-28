@@ -40,6 +40,91 @@ struct BackendConfiguration: Equatable, Sendable {
     }
 }
 
+/// Raw upstream OTA metadata. The reported current version may change before
+/// installation completes (observed while code 7 was downloading).
+struct VehicleOTAStatus: Codable, Equatable, Sendable {
+    let code: Int?
+    let reportedVersion: String?
+    let previousVersion: String?
+    let downloadPercent: Double?
+    let installPercent: Double?
+    let upgradePercent: Double?
+    let sampleTime: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case code = "fota_status"
+        case reportedVersion = "current_version"
+        case previousVersion = "last_version"
+        case downloadPercent = "download_percent"
+        case installPercent = "install_percent"
+        case upgradePercent = "upgrade_percent"
+        case sampleTime = "sample_time"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func string(_ k: CodingKeys) -> String? {
+            guard let value = try? c.decode(String.self, forKey: k) else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        func percent(_ k: CodingKeys) -> Double? {
+            let value = (try? c.decode(Double.self, forKey: k)) ?? string(k).flatMap(Double.init)
+            guard let value, value.isFinite, (0...100).contains(value) else { return nil }
+            return value
+        }
+        code = (try? c.decode(Int.self, forKey: .code)) ?? string(.code).flatMap(Int.init)
+        reportedVersion = string(.reportedVersion)
+        previousVersion = string(.previousVersion)
+        downloadPercent = percent(.downloadPercent)
+        installPercent = percent(.installPercent)
+        upgradePercent = percent(.upgradePercent)
+        sampleTime = (try? c.decode(Int64.self, forKey: .sampleTime)) ?? string(.sampleTime).flatMap(Int64.init)
+    }
+
+    var sampledAt: Date? {
+        guard let sampleTime, sampleTime > 0 else { return nil }
+        let seconds = sampleTime < 10_000_000_000 ? Double(sampleTime) : Double(sampleTime) / 1000
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    var hasData: Bool {
+        code != nil || reportedVersion != nil || previousVersion != nil
+            || downloadPercent != nil || installPercent != nil || upgradePercent != nil
+    }
+
+    var statusTitle: String {
+        // Only code 7 + download_percent is confirmed by observed vehicle data.
+        // Other codes are shown unclassified unless the payload supplies progress.
+        if code == 7, let downloadPercent {
+            return downloadPercent < 100 ? "正在下载升级包" : "下载完成 · 等待后续状态"
+        }
+        if let installPercent, code != 0 {
+            return installPercent < 100 ? "安装进度" : "安装进度已达100%"
+        }
+        if upgradePercent != nil, code != 0 { return "升级进度" }
+        if code == 0 { return "暂无升级进度上报" }
+        if code != nil { return "系统升级状态" }
+        return "软件版本"
+    }
+
+    func isStale(at now: Date) -> Bool {
+        guard let sampledAt else { return true }
+        let age = now.timeIntervalSince(sampledAt)
+        return age > 5 * 60 || age < -60
+    }
+
+    // Preserve raw version strings for diagnostics; display the suffix in the card.
+    static func displayVersion(_ raw: String?) -> String? {
+        raw.flatMap { $0.split(separator: "*").last.map(String.init) }
+    }
+}
+
+struct VehicleOTAObservation: Equatable, Sendable {
+    let vehicleID: String
+    let status: VehicleOTAStatus
+}
+
 struct VehicleDashboard: Codable, Equatable, Sendable {
     enum SpecialStatusKind: String, Codable, Equatable, Hashable, Sendable {
         case svt
@@ -55,6 +140,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
     let isSwapping: Bool
     let isRepairing: Bool
     let fotaStatusCode: Int?
+    let otaStatus: VehicleOTAStatus?
     let isSVTActive: Bool
     let repairSampledAt: Date?
     let fotaPreparingSampledAt: Date?
@@ -85,6 +171,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         isSwapping: Bool,
         isRepairing: Bool = false,
         fotaStatusCode: Int? = nil,
+        otaStatus: VehicleOTAStatus? = nil,
         isSVTActive: Bool = false,
         repairSampledAt: Date? = nil,
         fotaPreparingSampledAt: Date? = nil,
@@ -114,6 +201,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         self.isSwapping = isSwapping
         self.isRepairing = isRepairing
         self.fotaStatusCode = fotaStatusCode
+        self.otaStatus = otaStatus
         self.isSVTActive = isSVTActive
         self.repairSampledAt = repairSampledAt
         self.fotaPreparingSampledAt = fotaPreparingSampledAt
@@ -146,6 +234,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         isSwapping = try container.decodeIfPresent(Bool.self, forKey: .isSwapping) ?? false
         isRepairing = try container.decodeIfPresent(Bool.self, forKey: .isRepairing) ?? false
         fotaStatusCode = try container.decodeIfPresent(Int.self, forKey: .fotaStatusCode)
+        otaStatus = try? container.decodeIfPresent(VehicleOTAStatus.self, forKey: .otaStatus)
         isSVTActive = try container.decodeIfPresent(Bool.self, forKey: .isSVTActive) ?? false
         repairSampledAt = try container.decodeIfPresent(Date.self, forKey: .repairSampledAt)
         fotaPreparingSampledAt = try container.decodeIfPresent(Date.self, forKey: .fotaPreparingSampledAt)
@@ -480,6 +569,7 @@ struct NIOWidgetInfoResponse: Decodable, Sendable {
         let connectionStatus: NIOVehicleStatusResponse.ConnectionStatus?
         let exteriorStatus: NIOVehicleStatusResponse.ExteriorStatus?
         let specialStatus: NIOVehicleStatusResponse.SpecialStatus?
+        let otaStatus: VehicleOTAStatus?
         let socStatus: SOCStatus?
         let doorStatus: DoorStatus?
 
@@ -488,8 +578,20 @@ struct NIOWidgetInfoResponse: Decodable, Sendable {
             case connectionStatus = "connection_status"
             case exteriorStatus = "exterior_status"
             case specialStatus = "special_status"
+            case otaStatus = "fota_status"
             case socStatus = "soc_status"
             case doorStatus = "door_status"
+        }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            vehicleID = try c.decode(String.self, forKey: .vehicleID)
+            connectionStatus = try c.decodeIfPresent(NIOVehicleStatusResponse.ConnectionStatus.self, forKey: .connectionStatus)
+            exteriorStatus = try c.decodeIfPresent(NIOVehicleStatusResponse.ExteriorStatus.self, forKey: .exteriorStatus)
+            specialStatus = try c.decodeIfPresent(NIOVehicleStatusResponse.SpecialStatus.self, forKey: .specialStatus)
+            socStatus = try c.decodeIfPresent(SOCStatus.self, forKey: .socStatus)
+            doorStatus = try c.decodeIfPresent(DoorStatus.self, forKey: .doorStatus)
+            // An absent or malformed OTA object must not break the other widgets.
+            otaStatus = try? c.decodeIfPresent(VehicleOTAStatus.self, forKey: .otaStatus)
         }
     }
 
@@ -3147,6 +3249,7 @@ struct BackendClient: Sendable {
             isSwapping: (statusSpecial?.swapping ?? widgetSpecial?.swapping ?? 0) != 0,
             isRepairing: (statusSpecial?.repairing ?? widgetSpecial?.repairing ?? 0) != 0,
             fotaStatusCode: fotaStatusCode,
+            otaStatus: widgetStatus.otaStatus,
             isSVTActive: (statusSpecial?.svt ?? widgetSpecial?.svt ?? 0) != 0,
             repairSampledAt: (statusSpecial?.repairSampleTime ?? widgetSpecial?.repairSampleTime)
                 .flatMap(Self.positiveDateFromUnixTimestamp),

@@ -2753,6 +2753,76 @@ struct NIOPowerSwapAssistTests {
         #expect(afterDelete.map(\.name) == ["周末回家"])
     }
 
+    @Test func otaWidgetDecodesRealDownloadShapeWithoutChangingDrivingState() throws {
+        let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
+        let client = BackendClient(configuration: config)
+        let normal = """
+        {"result_code":"success","data":{"vehicle_id":"fixture","exterior_status":{"vehicle_state":1},"special_status":{"fota_status":0}}}
+        """
+        func widget(_ payload: String) throws -> NIOWidgetInfoResponse {
+            let json = """
+            {"result_code":"success","data":{"status":{"vehicle_id":"fixture","fota_status":\(payload)}}}
+            """
+            return try JSONDecoder().decode(NIOWidgetInfoResponse.self, from: Data(json.utf8))
+        }
+        let status = try JSONDecoder().decode(NIOVehicleStatusResponse.self, from: Data(normal.utf8))
+        let downloading = try widget("""
+        {"current_version":"example*4.0.0","last_version":"example*3.5.5","fota_status":7,"download_percent":20,"sample_time":1798437936000}
+        """)
+        let dashboard = try client.makeDashboard(status: status, widget: downloading)
+        let ota = try #require(dashboard.otaStatus)
+        #expect(ota.code == 7)
+        #expect(ota.downloadPercent == 20)
+        #expect(ota.installPercent == nil)
+        #expect(ota.statusTitle == "正在下载升级包")
+        #expect(ota.sampledAt == Date(timeIntervalSince1970: 1798437936))
+        #expect(VehicleOTAStatus.displayVersion(ota.reportedVersion) == "4.0.0")
+        #expect(dashboard.fotaStatusCode == 0)
+        #expect(dashboard.isDriving)
+        #expect(!ota.isStale(at: Date(timeIntervalSince1970: 1798438000)))
+        #expect(ota.isStale(at: Date(timeIntervalSince1970: 1798438300)))
+
+        let later = try client.makeDashboard(status: status, widget: widget("""
+        {"current_version":"example*4.0.0","last_version":"example*3.5.5","fota_status":"7","download_percent":"47","sample_time":"1798438238000"}
+        """))
+        #expect(later.otaStatus?.downloadPercent == 47)
+        #expect(!dashboard.hasSameDisplayedState(as: later))
+        let roundTrip = try JSONDecoder().decode(VehicleDashboard.self, from: JSONEncoder().encode(later))
+        #expect(roundTrip.otaStatus == later.otaStatus)
+        let invalid = try widget("""
+        {"fota_status":99,"download_percent":101,"install_percent":-3,"sample_time":"invalid"}
+        """)
+        #expect(invalid.data.status.otaStatus?.downloadPercent == nil)
+        #expect(invalid.data.status.otaStatus?.installPercent == nil)
+        #expect(invalid.data.status.otaStatus?.sampledAt == nil)
+        #expect(invalid.data.status.otaStatus?.statusTitle == "系统升级状态")
+        #expect(try widget("null").data.status.otaStatus == nil)
+        #expect(try widget("7").data.status.otaStatus == nil)
+        let finishedDownload = try widget("""
+        {"fota_status":7,"download_percent":100,"current_version":"example*4.0.0"}
+        """)
+        #expect(finishedDownload.data.status.otaStatus?.statusTitle == "下载完成 · 等待后续状态")
+        #expect(VehicleAutoRefreshPolicy.liveInterval(hasActiveOrders: false, isCharging: false, isSwapping: false, isWatchingOTA: true) == 15)
+    }
+
+    @MainActor @Test func otaProgressRemainsAvailableWhenNormalVehicleStatusFails() async throws {
+        let fixture = try VehicleIdentityFixture(vehicleID: "ota-fixture", displayName: "OTA fixture", imageReply: .httpFailure)
+        defer { fixture.cleanUp() }
+        fixture.scenario.setOTA(percent: 20, sampleTime: 1798437936000, normalStatusFails: true)
+        let model = fixture.model()
+        await model.refreshLiveData()
+        #expect(model.dashboard == nil)
+        #expect(model.otaObservation?.vehicleID == "ota-fixture")
+        #expect(model.otaObservation?.status.downloadPercent == 20)
+        fixture.scenario.setOTA(percent: 47, sampleTime: 1798438238000, normalStatusFails: true)
+        await model.refreshLiveData()
+        #expect(model.otaObservation?.status.downloadPercent == 47)
+        fixture.scenario.setOTA(percent: 20, sampleTime: 1798437936000, normalStatusFails: true)
+        await model.refreshLiveData()
+        #expect(model.otaObservation?.status.downloadPercent == 47)
+        #expect(model.otaObservationUnavailable)
+    }
+
     @Test func specialStatusDecodingPriorityAndBackwardCompatibleCache() throws {
         let config = try BackendConfiguration(
             baseURLString: "https://backend.example.com",
@@ -3195,6 +3265,16 @@ private final class VehicleIdentityScenario: @unchecked Sendable {
     private var displayName: String
     private var imageReply: VehicleImageReply
     private var imageConditionalETags: [String?] = []
+    private var otaFixture: [String: Any]?
+    private var normalStatusFails = false
+
+    func setOTA(percent: Int, sampleTime: Int64, normalStatusFails: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        otaFixture = ["current_version": "example*4.0.0", "last_version": "example*3.5.5",
+                      "fota_status": 7, "download_percent": percent, "sample_time": sampleTime]
+        self.normalStatusFails = normalStatusFails
+    }
 
     init(vehicleID: String, displayName: String, imageReply: VehicleImageReply) {
         self.vehicleID = vehicleID
@@ -3233,7 +3313,7 @@ private final class VehicleIdentityScenario: @unchecked Sendable {
                 return (Data("not an image".utf8), 200, ["Content-Type": "image/png"])
             }
         }
-        let vehicle: [String: Any] = [
+        var vehicle: [String: Any] = [
             "vehicle_id": vehicleID,
             "connection_status": ["connected": true],
             "exterior_status": ["vehicle_state": 2],
@@ -3253,8 +3333,10 @@ private final class VehicleIdentityScenario: @unchecked Sendable {
                 "image_fetched_at": "2026-11-13T08:00:00Z"
             ]
         case "/api/v1/vehicle/status":
+            if normalStatusFails { return (Data(), 502, [:]) }
             body = ["result_code": "success", "data": vehicle]
         case "/api/v1/vehicle/widget-info":
+            if let otaFixture { vehicle["fota_status"] = otaFixture }
             body = ["result_code": "success", "data": ["status": vehicle]]
         default:
             body = ["items": [], "limit": 2000, "offset": 0, "has_more": false]
