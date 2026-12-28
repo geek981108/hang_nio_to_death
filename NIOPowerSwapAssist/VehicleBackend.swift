@@ -169,6 +169,94 @@ struct VehicleOTAObservation: Equatable, Sendable {
     let status: VehicleOTAStatus
 }
 
+/// Presentation only: never infer control interlocks or replace a confirmed
+/// swap/repair/SVT with widget progress. The independent widget observation
+/// remains available as a secondary entry, even after its sample goes stale.
+struct VehicleOTAEntryPresentation: Equatable, Sendable {
+    enum Placement: Equatable, Sendable {
+        case primary, secondary, fallback
+    }
+
+    struct Evidence: Equatable, Sendable {
+        let vehicleID: String
+        let status: VehicleOTAStatus
+        let unavailable: Bool
+
+        func isStale(at now: Date) -> Bool { unavailable || status.isStale(at: now) }
+    }
+
+    let placement: Placement
+    let evidence: Evidence
+    let title: String
+    let progressPercent: Double?
+    let stale: Bool
+
+    var progressLabel: String? {
+        progressPercent.map {
+            let value = VehicleOTAStatus.progressLabelPercent($0)
+                .formatted(.number.precision(.fractionLength(0...1)))
+            return (stale && placement == .primary ? "上次 " : "") + value + "%"
+        }
+    }
+
+    var vehicleID: String { evidence.vehicleID }
+
+    static func evidence(dashboard: VehicleDashboard?, observation: VehicleOTAObservation?,
+                         unavailable: Bool) -> Evidence? {
+        if let observation, observation.status.hasData,
+           dashboard == nil || dashboard?.vehicleID == observation.vehicleID {
+            return Evidence(vehicleID: observation.vehicleID, status: observation.status, unavailable: unavailable)
+        }
+        if let dashboard, let status = dashboard.otaStatus, status.hasData {
+            // With no matching independent observation, label the cached
+            // dashboard payload as the last report, never as a fresh sample.
+            return Evidence(vehicleID: dashboard.vehicleID, status: status, unavailable: true)
+        }
+        return nil
+    }
+
+    static func make(dashboard: VehicleDashboard?, observation: VehicleOTAObservation?,
+                     unavailable: Bool, now: Date) -> Self? {
+        guard let evidence = evidence(dashboard: dashboard, observation: observation, unavailable: unavailable) else {
+            // A raw legacy FOTA flag without widget evidence still opens the old
+            // special-state detail; this result governs only the OTA widget entry.
+            return nil
+        }
+        let status = evidence.status
+        let stale = evidence.isStale(at: now)
+        let progress: Double? = {
+            guard status.code != 0 else { return nil }
+            if status.isObservedInstallationPhase { return status.displayedInstallationPercent ?? status.upgradePercent }
+            if status.code == 7 { return status.downloadPercent }
+            return status.displayedInstallationPercent ?? status.upgradePercent ?? status.downloadPercent
+        }()
+        let activeEvidence = status.code.map { $0 != 0 }
+            ?? (progress != nil || status.totalFlashDurationSeconds != nil)
+
+        if let dashboard {
+            let confirmed = dashboard.confirmedOTAInstallation(at: now, observation: observation,
+                                                               observationUnavailable: unavailable)
+            let primary = dashboard.primarySpecialStatus == .fota
+                || (dashboard.primarySpecialStatus == nil && confirmed != nil)
+            if primary {
+                return Self(placement: .primary, evidence: evidence,
+                            title: dashboard.vehicleStateLabel(at: now, otaObservation: observation,
+                                                                otaUnavailable: unavailable),
+                            progressPercent: progress, stale: stale)
+            }
+            guard activeEvidence else { return nil }
+            // Preserve the real vehicle state as the primary label; a download
+            // while parked and stale/parallel observations remain discoverable.
+            return Self(placement: .secondary, evidence: evidence,
+                        title: stale ? "上次升级进度" : status.statusTitle,
+                        progressPercent: progress, stale: stale)
+        }
+        return Self(placement: .fallback, evidence: evidence,
+                    title: stale && activeEvidence ? "上次升级进度" : status.statusTitle,
+                    progressPercent: progress, stale: stale)
+    }
+}
+
 struct VehicleDashboard: Codable, Equatable, Sendable {
     enum SpecialStatusKind: String, Codable, Equatable, Hashable, Sendable {
         case svt

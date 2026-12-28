@@ -3257,6 +3257,63 @@ struct NIOPowerSwapAssistTests {
         #expect(cached.otaStatus == ota)
     }
 
+    @Test func otaEntryMovesActiveAndStaleProgressIntoVehicleStatusWithoutMaskingOtherStates() throws {
+        let sample = Date(timeIntervalSince1970: 1798450340)
+        func ota(_ payload: String) throws -> VehicleOTAStatus {
+            try JSONDecoder().decode(VehicleOTAStatus.self, from: Data(payload.utf8))
+        }
+        let downloading = try ota(#"{"fota_status":7,"download_percent":54,"sample_time":1798450340}"#)
+        let preparing = try ota(#"{"fota_status":3,"total_flash_duration":3294,"sample_time":1798450340}"#)
+        let installing = try ota(#"{"fota_status":4,"flash_progress":90,"total_flash_duration":3294,"sample_time":1798450340}"#)
+        let idle = try ota(#"{"fota_status":0,"current_version":"example*4.0.0","sample_time":1798450340}"#)
+        func dashboard(state: Int = 2, rawFota: Int = 0, swapping: Bool = false,
+                       repairing: Bool = false, svt: Bool = false, cached: VehicleOTAStatus? = nil,
+                       stateSample: Date? = nil) -> VehicleDashboard {
+            VehicleDashboard(vehicleID: "fixture", isConnected: true, stateCode: state, stateSampledAt: stateSample,
+                             mileage: nil, isSwapping: swapping, isRepairing: repairing, fotaStatusCode: rawFota,
+                             otaStatus: cached, isSVTActive: svt, rawSpecialStatusFields: ["swapping": swapping ? "1" : "0"],
+                             stateOfCharge: 80, remainingRange: nil, remainingActualRange: nil, chargeStateCode: 0,
+                             chargingCurrent: nil, chargingPower: nil, chargingVoltage: nil, chargeLimitPercent: nil,
+                             batterySampledAt: nil, lockStatusCode: 1, location: nil, locationSampledAt: nil,
+                             insideTemperature: nil, outsideTemperature: nil, updatedAt: sample)
+        }
+        func entry(_ dashboard: VehicleDashboard?, _ status: VehicleOTAStatus?, at now: Date = sample,
+                   unavailable: Bool = false, observationID: String = "fixture") -> VehicleOTAEntryPresentation? {
+            let observation = status.map { VehicleOTAObservation(vehicleID: observationID, status: $0) }
+            return VehicleOTAEntryPresentation.make(dashboard: dashboard, observation: observation,
+                                                    unavailable: unavailable, now: now)
+        }
+        #expect(entry(dashboard(), idle) == nil)
+        #expect(entry(dashboard(), nil) == nil)
+        #expect(entry(dashboard(rawFota: 1), nil) == nil) // legacy FOTA dialog remains available
+        #expect(entry(dashboard(), downloading)?.placement == .secondary)
+        #expect(entry(dashboard(), downloading)?.progressPercent == 54)
+        #expect(entry(dashboard(), preparing)?.placement == .primary)
+        #expect(entry(dashboard(), preparing)?.title == "安装准备中")
+        #expect(entry(dashboard(state: 4), installing)?.placement == .primary)
+        #expect(entry(dashboard(state: 4), installing)?.title == "系统升级中")
+        #expect(entry(dashboard(state: 4), installing)?.progressPercent == 9)
+        #expect(entry(dashboard(state: 4), installing)?.progressLabel == "9%")
+        #expect(entry(dashboard(state: 4, swapping: true), installing)?.placement == .secondary)
+        #expect(entry(dashboard(state: 4, repairing: true), installing)?.placement == .secondary)
+        #expect(entry(dashboard(state: 4, svt: true), installing)?.placement == .secondary)
+        let later = sample.addingTimeInterval(301)
+        let stale = try #require(entry(dashboard(state: 4), installing, at: later))
+        #expect(stale.placement == .secondary)
+        #expect(stale.stale)
+        #expect(stale.title == "上次升级进度")
+        #expect(stale.progressLabel == "9%")
+        let corroborated = try #require(entry(dashboard(state: 4, stateSample: later), installing, at: later))
+        #expect(corroborated.placement == .primary)
+        #expect(corroborated.stale)
+        #expect(corroborated.progressLabel == "上次 9%")
+        #expect(entry(dashboard(state: 4), installing, unavailable: true)?.placement == .secondary)
+        #expect(entry(dashboard(), downloading, observationID: "other") == nil)
+        #expect(entry(dashboard(cached: installing), nil)?.stale == true)
+        #expect(entry(nil, downloading)?.placement == .fallback)
+        #expect(entry(nil, idle)?.placement == .fallback)
+    }
+
     @Test func otaExteriorStateFourIsNotSwapUnlessIndependentFlagConfirmsIt() throws {
         let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
         let client = BackendClient(configuration: config)

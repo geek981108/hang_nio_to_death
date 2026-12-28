@@ -23,6 +23,7 @@ struct VehicleDetailView: View {
     @State private var showingDebugDiagnostics = false
     @State private var showingSendRouteSheet = false
     @State private var showingSpecialStatusDetail = false
+    @State private var otaDetailSelection: VehicleOTADetailSelection?
     @State private var telemetryDisclosure = VehicleTelemetryDisclosureState()
 
     private var dailyPaths: [DailyVehiclePath] {
@@ -83,18 +84,21 @@ struct VehicleDetailView: View {
                     .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
                 }
 
-                // OTA comes from the widget endpoint, independently of general
-                // vehicle status. Still display it when that endpoint is unavailable.
-                if let ota = viewModel.otaObservation,
-                   ota.status.code != 0 || viewModel.dashboard == nil {
-                    otaStatusCard(ota.status)
+                // If general dashboard status is unavailable, retain a small
+                // independent widget entry rather than a full-height OTA card.
+                if viewModel.dashboard == nil && viewModel.otaObservation != nil {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        if let entry = VehicleOTAEntryPresentation.make(
+                            dashboard: nil, observation: viewModel.otaObservation,
+                            unavailable: viewModel.otaObservationUnavailable, now: context.date
+                        ) {
+                            otaFallbackEntry(entry)
+                        }
+                    }
                 }
                 if let dashboard = viewModel.dashboard {
                     TimelineView(.periodic(from: .now, by: 30)) { context in
                         statusHero(dashboard, now: context.date)
-                    }
-                    if let ota = viewModel.otaObservation, ota.status.code == 0 {
-                        otaStatusCard(ota.status)
                     }
                     if let activeOrder = viewModel.activeServiceOrders.first {
                         activeOrderHomeCard(activeOrder)
@@ -283,6 +287,11 @@ struct VehicleDetailView: View {
             )
             .equatable()
         }
+        .sheet(item: $otaDetailSelection) { selection in
+            VehicleOTADetailSheet(viewModel: viewModel, vehicleID: selection.vehicleID)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $showingSpecialStatusDetail) {
             if let dashboard = viewModel.dashboard, dashboard.hasActiveSpecialStatus {
                 specialStatusDetailSheet(dashboard)
@@ -304,6 +313,10 @@ struct VehicleDetailView: View {
         )
         let statusLabel = dashboard.vehicleStateLabel(
             at: now, otaObservation: viewModel.otaObservation, otaUnavailable: otaUnavailable
+        )
+        let otaEntry = VehicleOTAEntryPresentation.make(
+            dashboard: dashboard, observation: viewModel.otaObservation,
+            unavailable: otaUnavailable, now: now
         )
         let isDriving = dashboard.isDriving && confirmedInstallation == nil
         let isActiveState = dashboard.hasActiveSpecialStatus
@@ -330,7 +343,9 @@ struct VehicleDetailView: View {
                     Text(vehicleTitle)
                         .font(.system(size: 30, weight: .semibold, design: .rounded))
                     HStack(spacing: 6) {
-                        if dashboard.hasActiveSpecialStatus {
+                        if let otaEntry, otaEntry.placement == .primary {
+                            otaStatusChip(otaEntry, tint: statusDotColor, pulsing: true)
+                        } else if dashboard.hasActiveSpecialStatus {
                             Button {
                                 quickControlHapticCount += 1
                                 showingSpecialStatusDetail = true
@@ -362,6 +377,10 @@ struct VehicleDetailView: View {
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    if let otaEntry, otaEntry.placement == .secondary {
+                        otaStatusChip(otaEntry, tint: otaEntry.stale ? AppPalette.amber : AppPalette.violet,
+                                      pulsing: false)
+                    }
                 }
                 Spacer()
                 Button {
@@ -456,6 +475,60 @@ struct VehicleDetailView: View {
                 .strokeBorder(AppPalette.hairline, lineWidth: 1)
         }
         .shadow(color: AppPalette.cardShadow, radius: 12, x: 0, y: 5)
+    }
+
+    private func openOTAEntry(_ entry: VehicleOTAEntryPresentation) {
+        quickControlHapticCount += 1
+        otaDetailSelection = VehicleOTADetailSelection(vehicleID: entry.vehicleID)
+    }
+
+    private func otaStatusChip(_ entry: VehicleOTAEntryPresentation, tint: Color, pulsing: Bool) -> some View {
+        Button {
+            openOTAEntry(entry)
+        } label: {
+            HStack(spacing: 5) {
+                if pulsing {
+                    LivePulseDot(color: tint, size: 7, isPulsing: true)
+                } else {
+                    Image(systemName: entry.stale ? "clock.badge.exclamationmark" : "arrow.down.circle.fill")
+                        .font(.caption)
+                }
+                Text(entry.title)
+                    .fontWeight(.semibold)
+                    .lineLimit(2)
+                if let progress = entry.progressLabel {
+                    Text(progress)
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(entry.stale ? AppPalette.amber : tint)
+                        .fixedSize()
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(tint.opacity(0.75))
+            }
+            .font(.caption)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(tint.opacity(0.12), in: Capsule())
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
+        .accessibilityIdentifier("vehicle.ota.entry")
+        .accessibilityLabel([entry.title, entry.progressLabel, "查看升级详情"].compactMap { $0 }.joined(separator: "，"))
+    }
+
+    private func otaFallbackEntry(_ entry: VehicleOTAEntryPresentation) -> some View {
+        HStack(spacing: 10) {
+            Text("系统更新")
+                .font(.subheadline.weight(.semibold))
+            Spacer(minLength: 8)
+            otaStatusChip(entry, tint: entry.stale ? AppPalette.amber : AppPalette.violet,
+                          pulsing: false)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 14))
     }
 
     @ViewBuilder
@@ -897,12 +970,57 @@ private struct VehicleTelemetryFreshnessText: View {
     }
 }
 
-extension VehicleDetailView {
-    /// Independent OTA card: do not conflate download progress with installed
-    /// firmware or the legacy special-status vehicle-control interlock.
-    private func otaStatusCard(_ ota: VehicleOTAStatus) -> some View {
+private struct VehicleOTADetailSelection: Identifiable {
+    let vehicleID: String
+    var id: String { vehicleID }
+}
+
+private struct VehicleOTADetailSheet: View {
+    @ObservedObject var viewModel: VehicleViewModel
+    let vehicleID: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if let evidence = VehicleOTAEntryPresentation.evidence(
+                    dashboard: viewModel.dashboard, observation: viewModel.otaObservation,
+                    unavailable: viewModel.otaObservationUnavailable
+                ), evidence.vehicleID == vehicleID {
+                    VStack(alignment: .leading, spacing: 12) {
+                        otaStatusCard(evidence.status, unavailable: evidence.unavailable)
+                        if let dashboard = viewModel.dashboard, dashboard.vehicleID == vehicleID,
+                           dashboard.isFotaActive, let countdown = dashboard.fotaPreparingCountdownSeconds,
+                           countdown > 0 {
+                            Label("准备阶段上报倒计时：\(countdown) 秒", systemImage: "clock")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .accessibilityElement(children: .combine)
+                        }
+                    }
+                    .padding(16)
+                } else {
+                    ContentUnavailableView("暂无升级数据", systemImage: "arrow.down.circle",
+                                           description: Text("尚未收到该车辆的升级上报，之后可重新查看。"))
+                        .padding(.top, 24)
+                }
+            }
+            .background(AppPalette.canvas.ignoresSafeArea())
+            .navigationTitle("系统升级")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    /// Do not conflate download or install percentages with installed
+    /// firmware or vehicle-control interlocks.
+    private func otaStatusCard(_ ota: VehicleOTAStatus, unavailable: Bool) -> some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
-            let stale = ota.isStale(at: context.date) || viewModel.otaObservationUnavailable
+            let stale = ota.isStale(at: context.date) || unavailable
             let tint = stale ? AppPalette.amber : AppPalette.violet
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .top, spacing: 12) {
@@ -1030,6 +1148,9 @@ extension VehicleDetailView {
         .foregroundStyle(tint)
     }
 
+}
+
+extension VehicleDetailView {
     private func specialStatusColor(_ kind: VehicleDashboard.SpecialStatusKind) -> Color {
         switch kind {
         case .svt: return AppPalette.red
