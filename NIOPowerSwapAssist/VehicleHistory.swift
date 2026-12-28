@@ -381,6 +381,47 @@ struct ActiveServiceOrderPage: Decodable, Sendable {
     let items: [ActiveServiceOrder]
 }
 
+/// Whitelisted order-detail values from the backend. Missing booleans/amounts
+/// are not converted to false or zero.
+struct SwapReceipt: Decodable, Equatable, Sendable {
+    let isPaid: Bool?
+    let isFreeSwap: Bool?
+    let originPriceCNY: Double?
+    let actualPriceCNY: Double?
+    let originElectricityFeeCNY: Double?
+    let originServiceFeeCNY: Double?
+    let couponElectricityDiscountCNY: Double?
+    let couponServiceDiscountCNY: Double?
+    let startedAt: String?
+    let finishedAt: String?
+    let orderCreatedAt: String?
+    let targetBatteryCapLevel: Int?
+    let batteryCapLevel: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case isPaid = "is_paid"
+        case isFreeSwap = "is_free_swap"
+        case originPriceCNY = "origin_price_cny"
+        case actualPriceCNY = "actual_price_cny"
+        case originElectricityFeeCNY = "origin_electricity_fee_cny"
+        case originServiceFeeCNY = "origin_service_fee_cny"
+        case couponElectricityDiscountCNY = "coupon_electricity_discount_cny"
+        case couponServiceDiscountCNY = "coupon_service_discount_cny"
+        case startedAt = "started_at"
+        case finishedAt = "finished_at"
+        case orderCreatedAt = "order_created_at"
+        case targetBatteryCapLevel = "target_battery_cap_level"
+        case batteryCapLevel = "battery_cap_level"
+    }
+
+    var couponDiscountCNY: Double? {
+        guard couponElectricityDiscountCNY != nil || couponServiceDiscountCNY != nil else {
+            return nil
+        }
+        return (couponElectricityDiscountCNY ?? 0) + (couponServiceDiscountCNY ?? 0)
+    }
+}
+
 struct SwapEvent: Decodable, Equatable, Identifiable, Sendable {
     let id: String
     let status: String
@@ -394,6 +435,7 @@ struct SwapEvent: Decodable, Equatable, Identifiable, Sendable {
     let priceCurrency: String?
     let priceDescription: String?
     let paymentItems: [SwapPaymentItem]
+    let receipt: SwapReceipt?
     let exactEnergyKWh: Double?
     let estimatedEnergyKWh: Double?
     let energySource: String
@@ -420,6 +462,7 @@ struct SwapEvent: Decodable, Equatable, Identifiable, Sendable {
         case priceCurrency = "price_currency"
         case priceDescription = "price_description"
         case paymentItems = "payment_items"
+        case receipt
         case exactEnergyKWh = "exact_energy_kwh"
         case estimatedEnergyKWh = "estimated_energy_kwh"
         case energySource = "energy_source"
@@ -456,6 +499,7 @@ struct SwapEvent: Decodable, Equatable, Identifiable, Sendable {
         priceCurrency = try values.decodeIfPresent(String.self, forKey: .priceCurrency)
         priceDescription = try values.decodeIfPresent(String.self, forKey: .priceDescription)
         paymentItems = try values.decodeIfPresent([SwapPaymentItem].self, forKey: .paymentItems) ?? []
+        receipt = try values.decodeIfPresent(SwapReceipt.self, forKey: .receipt)
         exactEnergyKWh = try values.decodeIfPresent(Double.self, forKey: .exactEnergyKWh)
         estimatedEnergyKWh = try values.decodeIfPresent(Double.self, forKey: .estimatedEnergyKWh)
         energySource = try values.decode(String.self, forKey: .energySource)

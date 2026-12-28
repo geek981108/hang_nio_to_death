@@ -252,3 +252,8 @@ OAuth 细节：
 - [ ] 不要把登录口令放进 URL，也不要在日志里打印 `Authorization` / `X-API-Key`。
 - [ ] Claude/ChatGPT 等客户端只在服务端直连，浏览器页面会被 `Origin` 检查拒绝。
 - [ ] 行程轨迹依赖后台同步/补数：升级后需执行 `backfill-tracks` 才有历史轨迹（见 [README](../README.md)）。
+
+
+### 换电订单明细
+
+`/api/v1/swaps` 和 `/api/v1/swaps/{id}` 新增可空 `receipt`，从已保存的订单详情提取，不改变历史 `price_amount` 与 `occurred_at`。字段：`is_paid`、`is_free_swap`、`origin_price_cny`、`actual_price_cny`、`origin_electricity_fee_cny`、`origin_service_fee_cny`、`coupon_electricity_discount_cny`、`coupon_service_discount_cny`、`started_at`、`finished_at`、`order_created_at`、`target_battery_cap_level`、`battery_cap_level`。金额均为人民币元（优惠券原始分值除以 100），等级为上游代码而非 kWh。未知为 null，不等同于零或 false；不返回原始订单。详情金额并不自动代表已支付。匹配单价统计拒绝明确未支付、退款、取消及费用不吻合的订单；明确支付使用详情原价、优惠后金额及券减免核对，未提供支付标志的旧记录仍用原有严格核对规则。

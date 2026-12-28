@@ -2743,6 +2743,76 @@ fn schemas() -> Value {
             Some(&["order_no", "occurred_at"]),
         ),
     );
+    add(
+        "SwapReceipt",
+        object(
+            "订单详情中的已知原始字段（白名单）；不包含原始 JSON。金额单位为人民币元。",
+            &[
+                (
+                    "is_paid",
+                    opt(
+                        boolean("是否已支付。"),
+                        "未上报则为 null；false 表示未支付。",
+                    ),
+                ),
+                (
+                    "is_free_swap",
+                    opt(
+                        boolean("是否免费换电。"),
+                        "未上报则为 null；不根据零金额推断。",
+                    ),
+                ),
+                (
+                    "origin_price_cny",
+                    opt(number("原价，元。"), "仅订单详情原价。"),
+                ),
+                (
+                    "actual_price_cny",
+                    opt(
+                        number("详情优惠后金额，元。"),
+                        "尚未确认 is_paid 时不代表成功结算。",
+                    ),
+                ),
+                (
+                    "origin_electricity_fee_cny",
+                    opt(number("优惠前电费，元。"), "仅详情值。"),
+                ),
+                (
+                    "origin_service_fee_cny",
+                    opt(number("优惠前服务费，元。"), "仅详情值。"),
+                ),
+                (
+                    "coupon_electricity_discount_cny",
+                    opt(number("优惠券电费减免，元。"), "来自详情分转元。"),
+                ),
+                (
+                    "coupon_service_discount_cny",
+                    opt(number("优惠券服务费减免，元。"), "来自详情分转元。"),
+                ),
+                (
+                    "started_at",
+                    opt(date_time("开始时间。"), "未上报则为 null。"),
+                ),
+                (
+                    "finished_at",
+                    opt(date_time("完成时间。"), "未上报则为 null。"),
+                ),
+                (
+                    "order_created_at",
+                    opt(date_time("订单创建时间。"), "未上报则为 null。"),
+                ),
+                (
+                    "target_battery_cap_level",
+                    opt(integer("目标电池容量等级。"), "上游原始等级代码，非 kWh。"),
+                ),
+                (
+                    "battery_cap_level",
+                    opt(integer("电池容量等级。"), "上游原始等级代码，非 kWh。"),
+                ),
+            ],
+            None,
+        ),
+    );
     let mut event = vec![
         ("id", text("本地记录 ID。")),
         ("status", text("confirmed 或 observed_candidate。")),
@@ -2762,6 +2832,13 @@ fn schemas() -> Value {
         ("price_currency", opt(text("货币。"), "货币代码。")),
         ("price_description", opt(text("支付说明。"), "支付说明。")),
         ("payment_items", array("SwapPaymentItem", "支付分项。")),
+        (
+            "receipt",
+            opt(
+                reference("SwapReceipt"),
+                "可选结构化订单明细；旧记录缺少明细时为 null。",
+            ),
+        ),
         (
             "exact_energy_kwh",
             opt(number("精确电量。"), "仅来自订单的精确换电量，kWh。"),
@@ -4308,6 +4385,7 @@ mod tests {
             "SwapPaymentItem",
             "ImportedBattery",
             "ImportedOrder",
+            "SwapReceipt",
             "SwapEvent",
             "SwapEventPage",
             "ActiveServiceOrder",

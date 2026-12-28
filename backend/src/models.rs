@@ -264,6 +264,24 @@ pub struct ActiveServiceOrderPage {
     pub items: Vec<ActiveServiceOrder>,
 }
 
+/// Typed, whitelisted order-detail evidence; amounts in CNY, not cents.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct SwapReceipt {
+    pub is_paid: Option<bool>,
+    pub is_free_swap: Option<bool>,
+    pub origin_price_cny: Option<f64>,
+    pub actual_price_cny: Option<f64>,
+    pub origin_electricity_fee_cny: Option<f64>,
+    pub origin_service_fee_cny: Option<f64>,
+    pub coupon_electricity_discount_cny: Option<f64>,
+    pub coupon_service_discount_cny: Option<f64>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub order_created_at: Option<DateTime<Utc>>,
+    pub target_battery_cap_level: Option<u32>,
+    pub battery_cap_level: Option<u32>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SwapEvent {
     pub id: String,
@@ -278,6 +296,7 @@ pub struct SwapEvent {
     pub price_currency: Option<String>,
     pub price_description: Option<String>,
     pub payment_items: Vec<SwapPaymentItem>,
+    pub receipt: Option<SwapReceipt>,
     pub exact_energy_kwh: Option<f64>,
     pub estimated_energy_kwh: Option<f64>,
     pub energy_source: String,

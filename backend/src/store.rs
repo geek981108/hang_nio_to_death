@@ -107,6 +107,7 @@ struct EventRow {
     price_currency: Option<String>,
     price_description: Option<String>,
     payment_items_json: Option<String>,
+    raw_order_json: Option<String>,
     exact_energy_kwh: Option<f64>,
     estimated_energy_kwh: Option<f64>,
     energy_source: String,
@@ -2906,6 +2907,14 @@ fn event_from_row(row: EventRow) -> Result<SwapEvent, StoreError> {
         .transpose()
         .map_err(|error| StoreError::InvalidStoredData(error.to_string()))?
         .unwrap_or_default();
+    // Old imports without order detail continue to decode; malformed optional raw
+    // evidence must not break historical list/detail responses.
+    let receipt = row
+        .raw_order_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str(value).ok())
+        .as_ref()
+        .and_then(crate::service_order::swap_receipt_from_raw);
     Ok(SwapEvent {
         id: row.id,
         status: row.status,
@@ -2919,6 +2928,7 @@ fn event_from_row(row: EventRow) -> Result<SwapEvent, StoreError> {
         price_currency: row.price_currency,
         price_description: row.price_description,
         payment_items,
+        receipt,
         exact_energy_kwh: row.exact_energy_kwh,
         estimated_energy_kwh: row.estimated_energy_kwh,
         energy_source: row.energy_source,

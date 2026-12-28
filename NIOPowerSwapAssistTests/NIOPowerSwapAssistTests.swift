@@ -1422,6 +1422,40 @@ struct NIOPowerSwapAssistTests {
         #expect(event.estimatedEnergyKWh == 55.2)
         #expect(event.priceAmount == 12.5)
         #expect(event.paymentItems.first?.name == "换电服务费")
+        #expect(event.receipt == nil)
+    }
+
+    @Test func swapReceiptPreservesExplicitZeroAndFalse() throws {
+        let payload = """
+        {
+          "id": "qa-swap",
+          "status": "confirmed",
+          "occurred_at": "2026-10-09T09:10:00Z",
+          "price_amount": 25,
+          "price_currency": "CNY",
+          "energy_source": "order_detail",
+          "battery_source": "unknown",
+          "confidence": "high",
+          "receipt": {
+            "is_paid": false, "is_free_swap": false,
+            "origin_price_cny": 25, "actual_price_cny": 0,
+            "coupon_electricity_discount_cny": 10,
+            "coupon_service_discount_cny": 15
+          }
+        }
+        """
+        let event = try JSONDecoder().decode(SwapEvent.self, from: Data(payload.utf8))
+        let receipt = try #require(event.receipt)
+        #expect(receipt.isPaid == false)
+        #expect(receipt.isFreeSwap == false)
+        #expect(receipt.actualPriceCNY == 0)
+        #expect(receipt.originPriceCNY == 25)
+        #expect(receipt.couponDiscountCNY == 25)
+        #expect(receipt.startedAt == nil)
+        let partial = try JSONDecoder().decode(SwapReceipt.self, from: Data("{\"actual_price_cny\":0}".utf8))
+        #expect(partial.isPaid == nil)
+        #expect(partial.isFreeSwap == nil)
+        #expect(partial.couponDiscountCNY == nil)
     }
 
     @Test func activeServiceOrdersDecodeStationAndStatus() throws {

@@ -111,11 +111,12 @@ impl SwapPriceAccumulator {
 /// the reported net amount if it reconciles to identifiable original fees less
 /// coupon deductions and the order explicitly reports payment as settled.
 fn comparable_swap_price(swap: &SwapEvent) -> Option<(f64, f64, f64, f64)> {
-    let status = swap.order_status_name.as_deref()?;
-    if !(status.contains("已支付") || status.contains("支付完成"))
-        || ["待支付", "未支付", "退款", "取消"]
-            .iter()
-            .any(|s| status.contains(s))
+    let status = swap.order_status_name.as_deref().unwrap_or_default();
+    // Refunds and cancellations always win over a cached receipt. An explicit
+    // unpaid flag must never be counted merely because the list says "已支付".
+    if ["待支付", "未支付", "退款", "取消"]
+        .iter()
+        .any(|s| status.contains(s))
         || swap.price_currency.as_deref() != Some("CNY")
     {
         return None;
@@ -123,6 +124,40 @@ fn comparable_swap_price(swap: &SwapEvent) -> Option<(f64, f64, f64, f64)> {
     let energy = swap
         .exact_energy_kwh
         .filter(|v| v.is_finite() && *v > 0.0)?;
+    if let Some(receipt) = &swap.receipt {
+        match receipt.is_paid {
+            Some(false) => return None,
+            Some(true) => {
+                let gross = receipt.origin_price_cny?;
+                let paid = receipt.actual_price_cny?;
+                let electricity = receipt.origin_electricity_fee_cny;
+                let service = receipt.origin_service_fee_cny;
+                let ec = receipt.coupon_electricity_discount_cny;
+                let sc = receipt.coupon_service_discount_cny;
+                let coupon = ec.unwrap_or(0.0) + sc.unwrap_or(0.0);
+                let money = |v: f64| v.is_finite() && v >= 0.0;
+                let equal = |a: f64, b: f64| (a - b).abs() < 0.005;
+                if ![Some(gross), Some(paid), electricity, service, ec, sc]
+                    .into_iter()
+                    .flatten()
+                    .all(money)
+                    || !equal(gross - paid, coupon)
+                    || electricity
+                        .zip(service)
+                        .is_some_and(|(e, s)| !equal(e + s, gross))
+                    || electricity.zip(ec).is_some_and(|(e, c)| c > e + 0.004)
+                    || service.zip(sc).is_some_and(|(s, c)| c > s + 0.004)
+                {
+                    return None;
+                }
+                return Some((energy, gross, paid, coupon));
+            }
+            None => {}
+        }
+    }
+    if !(status.contains("已支付") || status.contains("支付完成")) {
+        return None;
+    }
     let paid = swap.price_amount.filter(|v| v.is_finite() && *v >= 0.0)?;
     let mut gross = 0.0;
     let mut coupon = 0.0;
@@ -530,6 +565,7 @@ mod tests {
             price_currency: Some("CNY".into()),
             price_description: None,
             payment_items,
+            receipt: None,
             exact_energy_kwh: energy,
             estimated_energy_kwh: Some(20.0),
             energy_source: "order".into(),
@@ -594,6 +630,54 @@ mod tests {
         assert_eq!(result.trend[0].period_start.to_string(), "2026-12-28");
         assert_eq!(result.trend[0].summary.paid_cny_per_kwh, Some(1.0));
         assert_eq!(result.trend[1].summary.paid_cny_per_kwh, Some(0.0));
+    }
+
+    #[test]
+    fn settled_receipt_overrides_legacy_price_but_not_unpaid_or_discrepancies() {
+        use crate::models::SwapReceipt;
+        let at = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let mut swap = swap_fixture("receipt", at, Some(10.0), 25.0, 25.0);
+        let mut receipt = SwapReceipt {
+            is_paid: Some(false),
+            is_free_swap: Some(false),
+            origin_price_cny: Some(25.0),
+            actual_price_cny: Some(0.0),
+            origin_electricity_fee_cny: Some(10.0),
+            origin_service_fee_cny: Some(15.0),
+            coupon_electricity_discount_cny: Some(10.0),
+            coupon_service_discount_cny: Some(15.0),
+            ..Default::default()
+        };
+        swap.receipt = Some(receipt.clone());
+        assert_eq!(comparable_swap_price(&swap), None);
+        receipt.is_paid = Some(true);
+        swap.order_status_name = Some("换电已完成".into());
+        swap.price_amount = Some(25.0); // list priceCash is not the settled amount
+        swap.receipt = Some(receipt.clone());
+        assert_eq!(comparable_swap_price(&swap), Some((10.0, 25.0, 0.0, 25.0)));
+        // Contradictory fee breakdown, even by one cent, cannot enter the cohort.
+        receipt.origin_service_fee_cny = Some(15.01);
+        swap.receipt = Some(receipt.clone());
+        assert_eq!(comparable_swap_price(&swap), None);
+        receipt.origin_service_fee_cny = Some(15.0);
+        receipt.coupon_service_discount_cny = None;
+        swap.receipt = Some(receipt.clone());
+        assert_eq!(comparable_swap_price(&swap), None);
+        receipt.coupon_service_discount_cny = Some(15.0);
+        receipt.actual_price_cny = None;
+        swap.receipt = Some(receipt.clone());
+        assert_eq!(comparable_swap_price(&swap), None);
+        receipt.actual_price_cny = Some(0.0);
+        swap.receipt = Some(receipt.clone());
+        swap.order_status_name = Some("已退款".into());
+        assert_eq!(comparable_swap_price(&swap), None);
+        receipt.is_paid = None;
+        swap.receipt = Some(receipt);
+        swap.order_status_name = Some("已支付".into());
+        swap.price_amount = Some(0.0);
+        assert_eq!(comparable_swap_price(&swap), Some((10.0, 25.0, 0.0, 25.0)));
+        swap.receipt = None;
+        assert_eq!(comparable_swap_price(&swap), Some((10.0, 25.0, 0.0, 25.0)));
     }
 
     #[test]

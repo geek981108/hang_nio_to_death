@@ -942,6 +942,62 @@ fn is_completed_order(order: &ObservedServiceOrder) -> bool {
             .is_some_and(|name| name.contains("完成") || name.contains("已支付"))
 }
 
+/// Expose only known receipt fields; never propagate arbitrary raw payload data.
+/// Missing and explicitly zero/false are deliberately distinct.
+pub(crate) fn swap_receipt_from_raw(raw: &Value) -> Option<crate::models::SwapReceipt> {
+    let detail = raw.get("orderDetail")?;
+    if !detail.is_object() {
+        return None;
+    }
+    let amount = |keys: &[&str]| {
+        value_at_any_key(detail, keys)
+            .and_then(value_as_f64)
+            .filter(|v| *v >= 0.0)
+    };
+    let flag = |keys: &[&str]| {
+        let value = value_at_any_key(detail, keys)?;
+        value.as_bool().or_else(|| match value.as_str() {
+            Some("true" | "1") => Some(true),
+            Some("false" | "0") => Some(false),
+            _ => match value.as_i64() {
+                Some(1) => Some(true),
+                Some(0) => Some(false),
+                _ => None,
+            },
+        })
+    };
+    let coupon = |key: &str| {
+        detail
+            .get("coupon_info")?
+            .get(key)
+            .and_then(value_as_f64)
+            .filter(|cents| *cents >= 0.0 && cents.fract() == 0.0)
+            .map(|cents| cents / 100.0)
+    };
+    let time = |keys: &[&str]| {
+        value_at_any_key(detail, keys)
+            .and_then(timestamp)
+            .filter(|t| t.timestamp() > 0)
+    };
+    let cap = |keys: &[&str]| value_at_any_key(detail, keys).and_then(value_as_u32);
+    let receipt = crate::models::SwapReceipt {
+        is_paid: flag(&["is_paid", "isPaid"]),
+        is_free_swap: flag(&["is_free_swap", "isFreeSwap"]),
+        origin_price_cny: amount(&["origin_price", "originPrice"]),
+        actual_price_cny: amount(&["actual_price", "actualPrice"]),
+        origin_electricity_fee_cny: amount(&["origin_electricity_price"]),
+        origin_service_fee_cny: amount(&["origin_service_price"]),
+        coupon_electricity_discount_cny: coupon("deducted_electricity_fee"),
+        coupon_service_discount_cny: coupon("deducted_service_fee"),
+        started_at: time(&["start_time", "startTime"]),
+        finished_at: time(&["finish_time", "finishTime"]),
+        order_created_at: time(&["creation_time", "created_time", "create_time", "createTime"]),
+        target_battery_cap_level: cap(&["target_battery_cap_level", "targetBatteryCapLevel"]),
+        battery_cap_level: cap(&["battery_cap_level", "batteryCapLevel"]),
+    };
+    (receipt != crate::models::SwapReceipt::default()).then_some(receipt)
+}
+
 fn payment_items_from_detail(detail: &Value) -> Vec<SwapPaymentItem> {
     fn line_name(detail: &Value, pointer: &str, fallback: &str) -> String {
         detail
@@ -1102,7 +1158,7 @@ fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
     let raw = value
         .as_i64()
         .or_else(|| value.as_str().and_then(|value| value.parse::<i64>().ok()))?;
-    if raw.abs() < 100_000_000_000 {
+    if raw.unsigned_abs() < 100_000_000_000 {
         Utc.timestamp_opt(raw, 0).single()
     } else {
         Utc.timestamp_millis_opt(raw).single()
@@ -1504,6 +1560,54 @@ mod tests {
         assert!((items[2].amount + 82.74).abs() < 1e-9);
         let total: f64 = items.iter().map(|item| item.amount).sum();
         assert!(total.abs() < 1e-9);
+    }
+
+    #[test]
+    fn typed_swap_receipt_distinguishes_zero_false_and_unknown() {
+        let raw = serde_json::json!({"priceCash": 25, "orderDetail": {
+            "is_paid": false,
+            "is_free_swap": 0,
+            "origin_price": "25.00",
+            "actual_price": 0,
+            "origin_electricity_price": 10.0,
+            "origin_service_price": 15.0,
+            "coupon_info": {"deducted_electricity_fee": 1000, "deducted_service_fee": "1500"},
+            "start_time": 1793253068_i64,
+            "finish_time": 1793255321000_i64,
+            "creation_time": 1793253000,
+            "target_battery_cap_level": 1,
+            "battery_cap_level": "2",
+            "private_field": "must not return"
+        }});
+        let r = swap_receipt_from_raw(&raw).unwrap();
+        assert_eq!(r.is_paid, Some(false));
+        assert_eq!(r.is_free_swap, Some(false));
+        assert_eq!(r.actual_price_cny, Some(0.0));
+        assert_eq!(r.origin_price_cny, Some(25.0));
+        assert_eq!(r.coupon_electricity_discount_cny, Some(10.0));
+        assert_eq!(r.coupon_service_discount_cny, Some(15.0));
+        assert_eq!(r.started_at.unwrap().timestamp(), 1793253068);
+        assert_eq!(r.finished_at.unwrap().timestamp(), 1793255321);
+        assert_eq!(r.order_created_at.unwrap().timestamp(), 1793253000);
+        assert_eq!(r.target_battery_cap_level, Some(1));
+        assert_eq!(r.battery_cap_level, Some(2));
+        assert!(
+            serde_json::to_value(&r)
+                .unwrap()
+                .get("private_field")
+                .is_none()
+        );
+        assert!(swap_receipt_from_raw(&serde_json::json!({"priceCash": 0})).is_none());
+        assert!(swap_receipt_from_raw(&serde_json::json!({"orderDetail": []})).is_none());
+        let partial = swap_receipt_from_raw(&serde_json::json!({"orderDetail": {
+            "actual_price": 0, "is_paid": "unknown", "coupon_info": {"deducted_service_fee": 0}
+        }}))
+        .unwrap();
+        assert_eq!(partial.is_paid, None);
+        assert_eq!(partial.is_free_swap, None);
+        assert_eq!(partial.actual_price_cny, Some(0.0));
+        assert_eq!(partial.coupon_service_discount_cny, Some(0.0));
+        assert_eq!(partial.coupon_electricity_discount_cny, None);
     }
 
     #[test]
