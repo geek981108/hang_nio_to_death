@@ -3164,6 +3164,59 @@ struct NIOPowerSwapAssistTests {
         #expect(widget(swapping: true, ota: false).statusText == "正在换电")
     }
 
+    @Test func freshExteriorStateCorroboratesOlderInstallationProgressWithoutRefreshingIt() throws {
+        let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
+        let client = BackendClient(configuration: config)
+        let now = Date(timeIntervalSince1970: 1798451090.765)
+        func makeDashboard(
+            exterior: Int = 4, exteriorSample: Int64 = 1798451090765,
+            swapping: String = "0", otaCode: Int = 4,
+            sample: Int64 = 1798450651000
+        ) throws -> VehicleDashboard {
+            let status = try JSONDecoder().decode(NIOVehicleStatusResponse.self, from: Data("""
+            {"result_code":"success","data":{"vehicle_id":"fixture","exterior_status":{"vehicle_state":2,"sample_time":1798450000000},"special_status":{"swapping":\(swapping),"fota_status":0}}}
+            """.utf8))
+            let widget = try JSONDecoder().decode(NIOWidgetInfoResponse.self, from: Data("""
+            {"result_code":"success","data":{"status":{"vehicle_id":"fixture","exterior_status":{"vehicle_state":\(exterior),"sample_time":\(exteriorSample)},"special_status":{"swapping":\(swapping),"fota_status":0},"fota_status":{"fota_status":\(otaCode),"flash_progress":90,"total_flash_duration":3294,"sample_time":\(sample)}}}}
+            """.utf8))
+            return try client.makeDashboard(status: status, widget: widget)
+        }
+        let current = try makeDashboard()
+        let ota = try #require(current.otaStatus)
+        let observation = VehicleOTAObservation(vehicleID: current.vehicleID, status: ota)
+        #expect(current.stateCode == 4)
+        #expect(current.stateSampledAt == now)
+        #expect(ota.displayedInstallationPercent == 9)
+        #expect(ota.isStale(at: now))
+        #expect(current.vehicleStateLabel(at: now, otaObservation: observation, otaUnavailable: false) == "系统升级中")
+        #expect(current.vehicleStateLabel(at: now.addingTimeInterval(301), otaObservation: observation, otaUnavailable: false) == "车辆状态待确认 (4)")
+        #expect(current.vehicleStateLabel(at: now, otaObservation: observation, otaUnavailable: true) == "车辆状态待确认 (4)")
+        let otherCar = VehicleOTAObservation(vehicleID: "another", status: ota)
+        #expect(current.vehicleStateLabel(at: now, otaObservation: otherCar, otaUnavailable: false) == "车辆状态待确认 (4)")
+        let explicitSwap = try makeDashboard(swapping: "1")
+        #expect(explicitSwap.vehicleStateLabel(at: now, otaObservation: observation, otaUnavailable: false) == "正在换电")
+        let unknownSwap = try makeDashboard(swapping: "null")
+        #expect(unknownSwap.vehicleStateLabel(at: now, otaObservation: observation, otaUnavailable: false) == "车辆状态待确认 (4)")
+        let parked = try makeDashboard(exterior: 2)
+        #expect(parked.vehicleStateLabel(at: now, otaObservation: observation, otaUnavailable: false) == "已驻车")
+        let ended = try makeDashboard(otaCode: 0, sample: 1798451090765)
+        #expect(ended.vehicleStateLabel(at: now, otaObservation: observation, otaUnavailable: false) == "车辆状态待确认 (4)")
+        let ancient = try makeDashboard(sample: 1798400000000)
+        let ancientObservation = VehicleOTAObservation(vehicleID: ancient.vehicleID, status: try #require(ancient.otaStatus))
+        #expect(ancient.vehicleStateLabel(at: now, otaObservation: ancientObservation, otaUnavailable: false) == "车辆状态待确认 (4)")
+        let newExterior = try makeDashboard(exteriorSample: 1798451090766)
+        #expect(!current.hasSameDisplayedState(as: newExterior))
+        #expect(current.hasSameLegacyDisplayedState(as: newExterior))
+
+        let widgetOTA = try JSONDecoder().decode(WidgetOTAInstallation.self, from: Data(#"{"fota_status":4,"flash_progress":90,"total_flash_duration":3294,"sample_time":1798450651000}"#.utf8))
+        #expect(!widgetOTA.isConfirmed(at: now))
+        #expect(widgetOTA.isConfirmed(at: now, exteriorCode: 4, exteriorSampledAt: now, swapping: 0))
+        #expect(!widgetOTA.isConfirmed(at: now, exteriorCode: 4, exteriorSampledAt: now, swapping: 1))
+        #expect(!widgetOTA.isConfirmed(at: now, exteriorCode: 4, exteriorSampledAt: now, swapping: nil))
+        #expect(!widgetOTA.isConfirmed(at: now, exteriorCode: 2, exteriorSampledAt: now, swapping: 0))
+        #expect(!widgetOTA.isConfirmed(at: now.addingTimeInterval(301), exteriorCode: 4, exteriorSampledAt: now, swapping: 0))
+    }
+
     @Test func otaFlashDurationAndInstallPercentValidateIndependently() throws {
         func decode(_ json: String) throws -> VehicleOTAStatus {
             try JSONDecoder().decode(VehicleOTAStatus.self, from: Data(json.utf8))

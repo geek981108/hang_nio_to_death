@@ -379,6 +379,7 @@ final class UserDefaultsVehicleDashboardCache: VehicleDashboardCaching {
 extension VehicleDashboard {
     func hasSameDisplayedState(as other: VehicleDashboard) -> Bool {
         hasSameLegacyDisplayedState(as: other) && liveDetails == other.liveDetails
+            && stateSampledAt == other.stateSampledAt
     }
 
     /// Existing widgets/live activities do not consume the new read-only

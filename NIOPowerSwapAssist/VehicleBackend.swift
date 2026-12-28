@@ -180,6 +180,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
     let vehicleID: String
     let isConnected: Bool
     let stateCode: Int?
+    let stateSampledAt: Date?
     let mileage: Double?
     let isSwapping: Bool
     let isRepairing: Bool
@@ -212,6 +213,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         vehicleID: String,
         isConnected: Bool,
         stateCode: Int?,
+        stateSampledAt: Date? = nil,
         mileage: Double?,
         isSwapping: Bool,
         isRepairing: Bool = false,
@@ -244,6 +246,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         self.vehicleID = vehicleID
         self.isConnected = isConnected
         self.stateCode = stateCode
+        self.stateSampledAt = stateSampledAt
         self.mileage = mileage
         self.isSwapping = isSwapping
         self.isRepairing = isRepairing
@@ -277,6 +280,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         vehicleID = try container.decode(String.self, forKey: .vehicleID)
         isConnected = try container.decode(Bool.self, forKey: .isConnected)
         stateCode = try container.decodeIfPresent(Int.self, forKey: .stateCode)
+        stateSampledAt = try container.decodeIfPresent(Date.self, forKey: .stateSampledAt)
         mileage = try container.decodeIfPresent(Double.self, forKey: .mileage)
         isSwapping = try container.decodeIfPresent(Bool.self, forKey: .isSwapping) ?? false
         isRepairing = try container.decodeIfPresent(Bool.self, forKey: .isRepairing) ?? false
@@ -339,7 +343,26 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         guard !observationUnavailable, let observation,
               observation.vehicleID == vehicleID else { return nil }
         let status = observation.status
-        return status.isObservedInstallationPhase && !status.isStale(at: now) ? status : nil
+        guard status.isObservedInstallationPhase else { return nil }
+        if let latest = otaStatus, !latest.isObservedInstallationPhase, latest.code != nil,
+           latest.sampledAt.map({ $0 >= (status.sampledAt ?? .distantPast) }) ?? true {
+            return nil
+        }
+        if !status.isStale(at: now) { return status }
+
+        // OTA percentage may stop advancing/re-sampling during flashing. A new
+        // state=4 sample independently corroborates the same vehicle's latest
+        // installation phase, without refreshing the old progress timestamp.
+        // Bound correlation to a plausible upgrade window and require explicit
+        // no-swap evidence; unknown/stale exterior data cannot corroborate OTA.
+        guard stateCode == 4, !isSwapping,
+              ["0", "false"].contains(rawSpecialStatusFields?["swapping"] ?? ""),
+              let stateSampledAt, let otaSample = status.sampledAt,
+              (-60...300).contains(now.timeIntervalSince(stateSampledAt)),
+              stateSampledAt >= otaSample else { return nil }
+        let correlationWindow = max(1800, min(21600, Double(status.totalFlashDurationSeconds ?? 0) + 1800))
+        let age = now.timeIntervalSince(otaSample)
+        return (0...correlationWindow).contains(age) ? status : nil
     }
 
     func vehicleStateLabel(
@@ -678,10 +701,37 @@ struct NIOVehicleStatusResponse: Decodable, Sendable {
     struct ExteriorStatus: Decodable, Sendable {
         let mileage: Double?
         let vehicleState: Int?
+        let sampleTime: Int64?
 
         enum CodingKeys: String, CodingKey {
             case mileage
             case vehicleState = "vehicle_state"
+            case sampleTime = "sample_time"
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            mileage = try values.decodeIfPresent(Double.self, forKey: .mileage)
+            vehicleState = try values.decodeIfPresent(Int.self, forKey: .vehicleState)
+            sampleTime = (try? values.decode(Int64.self, forKey: .sampleTime))
+                ?? (try? values.decode(String.self, forKey: .sampleTime)).flatMap {
+                    Int64($0.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+        }
+
+        var sampledAt: Date? {
+            guard let sampleTime, sampleTime > 0 else { return nil }
+            let seconds = sampleTime < 10_000_000_000 ? Double(sampleTime) : Double(sampleTime) / 1000
+            return Date(timeIntervalSince1970: seconds)
+        }
+
+        static func mostRecent(_ primary: Self?, _ fallback: Self?) -> Self? {
+            guard primary?.vehicleState != nil else { return fallback }
+            guard fallback?.vehicleState != nil else { return primary }
+            if let fallbackTime = fallback?.sampledAt, fallbackTime > (primary?.sampledAt ?? .distantPast) {
+                return fallback
+            }
+            return primary
         }
     }
 
@@ -3555,13 +3605,16 @@ struct BackendClient: Sendable {
             }
             return merged.isEmpty ? nil : merged
         }()
+        let exterior = NIOVehicleStatusResponse.ExteriorStatus.mostRecent(
+            status.data.exteriorStatus, widgetStatus.exteriorStatus
+        )
         return VehicleDashboard(
             vehicleID: status.data.vehicleID,
             isConnected: status.data.connectionStatus?.connected
                 ?? widgetStatus.connectionStatus?.connected
                 ?? false,
-            stateCode: status.data.exteriorStatus?.vehicleState
-                ?? widgetStatus.exteriorStatus?.vehicleState,
+            stateCode: exterior?.vehicleState,
+            stateSampledAt: exterior?.sampledAt,
             mileage: status.data.exteriorStatus?.mileage
                 ?? widgetStatus.exteriorStatus?.mileage,
             isSwapping: (statusSpecial?.swapping ?? widgetSpecial?.swapping ?? 0) != 0,
