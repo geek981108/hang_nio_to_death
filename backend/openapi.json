@@ -5059,6 +5059,17 @@
             ],
             "description": "支付说明。"
           },
+          "receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SwapReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选结构化订单明细；旧记录缺少明细时为 null。"
+          },
           "station_address": {
             "anyOf": [
               {
@@ -5118,6 +5129,7 @@
           "price_currency",
           "price_description",
           "payment_items",
+          "receipt",
           "exact_energy_kwh",
           "estimated_energy_kwh",
           "energy_source",
@@ -5325,6 +5337,186 @@
           "gross_cny_per_kwh",
           "paid_cny_per_kwh",
           "saved_cny_per_kwh"
+        ],
+        "type": "object"
+      },
+      "SwapReceipt": {
+        "description": "订单详情中的已知原始字段（白名单）；不包含原始 JSON。金额单位为人民币元。",
+        "properties": {
+          "actual_price_cny": {
+            "anyOf": [
+              {
+                "description": "详情优惠后金额，元。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "尚未确认 is_paid 时不代表成功结算。"
+          },
+          "battery_cap_level": {
+            "anyOf": [
+              {
+                "description": "电池容量等级。",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游原始等级代码，非 kWh。"
+          },
+          "coupon_electricity_discount_cny": {
+            "anyOf": [
+              {
+                "description": "优惠券电费减免，元。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "来自详情分转元。"
+          },
+          "coupon_service_discount_cny": {
+            "anyOf": [
+              {
+                "description": "优惠券服务费减免，元。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "来自详情分转元。"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "description": "完成时间。",
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "未上报则为 null。"
+          },
+          "is_free_swap": {
+            "anyOf": [
+              {
+                "description": "是否免费换电。",
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "未上报则为 null；不根据零金额推断。"
+          },
+          "is_paid": {
+            "anyOf": [
+              {
+                "description": "是否已支付。",
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "未上报则为 null；false 表示未支付。"
+          },
+          "order_created_at": {
+            "anyOf": [
+              {
+                "description": "订单创建时间。",
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "未上报则为 null。"
+          },
+          "origin_electricity_fee_cny": {
+            "anyOf": [
+              {
+                "description": "优惠前电费，元。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "仅详情值。"
+          },
+          "origin_price_cny": {
+            "anyOf": [
+              {
+                "description": "原价，元。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "仅订单详情原价。"
+          },
+          "origin_service_fee_cny": {
+            "anyOf": [
+              {
+                "description": "优惠前服务费，元。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "仅详情值。"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "description": "开始时间。",
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "未上报则为 null。"
+          },
+          "target_battery_cap_level": {
+            "anyOf": [
+              {
+                "description": "目标电池容量等级。",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游原始等级代码，非 kWh。"
+          }
+        },
+        "required": [
+          "is_paid",
+          "is_free_swap",
+          "origin_price_cny",
+          "actual_price_cny",
+          "origin_electricity_fee_cny",
+          "origin_service_fee_cny",
+          "coupon_electricity_discount_cny",
+          "coupon_service_discount_cny",
+          "started_at",
+          "finished_at",
+          "order_created_at",
+          "target_battery_cap_level",
+          "battery_cap_level"
         ],
         "type": "object"
       },
@@ -6098,6 +6290,347 @@
         ],
         "type": "object"
       },
+      "VehicleJourneyMetrics": {
+        "description": "行程详情原始指标。缺失、无效及负值哨兵保留为 null；不推断单位或含义。能量回收比例 reg_eng_pct 不作为互斥耗能占比。",
+        "properties": {
+          "adas_eng_pct": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 adas_eng_pct；未提供则为空。"
+          },
+          "dri_eng_pct": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 dri_eng_pct；未提供则为空。"
+          },
+          "end_dump_energy": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 end_dump_energy；未提供则为空。"
+          },
+          "end_remaining_range": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 end_remaining_range；未提供则为空。"
+          },
+          "end_soc": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 end_soc；未提供则为空。"
+          },
+          "hv_ass_eng_pct": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 hv_ass_eng_pct；未提供则为空。"
+          },
+          "hvh_eng_pct": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 hvh_eng_pct；未提供则为空。"
+          },
+          "lv_ass_eng_pct": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 lv_ass_eng_pct；未提供则为空。"
+          },
+          "nop_duration": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 nop_duration；未提供则为空。"
+          },
+          "nop_freeway_duration": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 nop_freeway_duration；未提供则为空。"
+          },
+          "nop_freeway_odometer": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 nop_freeway_odometer；未提供则为空。"
+          },
+          "nop_mileage": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 nop_mileage；未提供则为空。"
+          },
+          "nop_odometer": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 nop_odometer；未提供则为空。"
+          },
+          "nop_touch_trip_count": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 nop_touch_trip_count；未提供则为空。"
+          },
+          "nop_urban_duration": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 nop_urban_duration；未提供则为空。"
+          },
+          "nop_urban_odometer": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 nop_urban_odometer；未提供则为空。"
+          },
+          "np_duration": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 np_duration；未提供则为空。"
+          },
+          "np_mileage": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 np_mileage；未提供则为空。"
+          },
+          "np_odometer": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 np_odometer；未提供则为空。"
+          },
+          "reg_eng_pct": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 reg_eng_pct；未提供则为空。"
+          },
+          "start_dump_energy": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 start_dump_energy；未提供则为空。"
+          },
+          "start_remaining_range": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 start_remaining_range；未提供则为空。"
+          },
+          "start_soc": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 start_soc；未提供则为空。"
+          },
+          "trip_average_drive_consum": {
+            "anyOf": [
+              {
+                "description": "上游原始数值。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 trip_average_drive_consum；未提供则为空。"
+          },
+          "weather_code": {
+            "anyOf": [
+              {
+                "description": "上游天气代码。",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游 entertainment.weather.code；未提供则为空。"
+          },
+          "zero_hard_brake": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游原始标记/代码。"
+          },
+          "zero_touch": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "上游原始标记/代码。"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
       "VehicleProfile": {
         "description": "车辆身份与缓存图片状态；图片字节不在本结构内，按 image_available 决定是否请求图片接口。",
         "properties": {
@@ -6501,6 +7034,17 @@
             "description": "是否为上游合并行程。",
             "type": "boolean"
           },
+          "journey_metrics": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VehicleJourneyMetrics"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选行程详情指标；历史行程可能没有。"
+          },
           "maximum_speed_kph": {
             "anyOf": [
               {
@@ -6599,7 +7143,8 @@
           "rapid_acceleration_count",
           "rapid_deceleration_count",
           "rapid_swerve_count",
-          "is_combined"
+          "is_combined",
+          "journey_metrics"
         ],
         "type": "object"
       },
