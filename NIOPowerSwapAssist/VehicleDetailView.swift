@@ -82,8 +82,17 @@ struct VehicleDetailView: View {
                     .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
                 }
 
+                // OTA comes from the widget endpoint, independently of general
+                // vehicle status. Still display it when that endpoint is unavailable.
+                if let ota = viewModel.otaObservation,
+                   ota.status.code != 0 || viewModel.dashboard == nil {
+                    otaStatusCard(ota.status)
+                }
                 if let dashboard = viewModel.dashboard {
                     statusHero(dashboard)
+                    if let ota = viewModel.otaObservation, ota.status.code == 0 {
+                        otaStatusCard(ota.status)
+                    }
                     if let activeOrder = viewModel.activeServiceOrders.first {
                         activeOrderHomeCard(activeOrder)
                     }
@@ -452,6 +461,123 @@ struct VehicleDetailView: View {
                 endPoint: .bottomTrailing
             )
         }
+    }
+
+    /// Independent OTA card: do not conflate download progress with installed
+    /// firmware or the legacy special-status vehicle-control interlock.
+    private func otaStatusCard(_ ota: VehicleOTAStatus) -> some View {
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            let stale = ota.isStale(at: context.date) || viewModel.otaObservationUnavailable
+            let tint = stale ? AppPalette.amber : AppPalette.violet
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(tint)
+                        .frame(width: 42, height: 42)
+                        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 13))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("系统更新")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Text(ota.statusTitle)
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                    }
+                    Spacer(minLength: 4)
+                    if let code = ota.code {
+                        Text("状态码 \(code)")
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let reported = VehicleOTAStatus.displayVersion(ota.reportedVersion) {
+                    HStack(alignment: .center, spacing: 12) {
+                        if let previous = VehicleOTAStatus.displayVersion(ota.previousVersion) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("上一版本").font(.caption2).foregroundStyle(.secondary)
+                                Text(previous).font(.title3.weight(.semibold).monospacedDigit())
+                            }
+                            Image(systemName: "arrow.right").foregroundStyle(.secondary)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("接口上报版本").font(.caption2).foregroundStyle(.secondary)
+                            Text(reported)
+                                .font(.title3.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(tint)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+
+                if ota.code != 0 {
+                    if let value = ota.downloadPercent {
+                        otaProgressRow("下载进度", percent: value, tint: tint)
+                    }
+                    if let value = ota.installPercent {
+                        otaProgressRow("安装进度", percent: value, tint: tint)
+                    }
+                    if let value = ota.upgradePercent {
+                        otaProgressRow("升级进度", percent: value, tint: tint)
+                    }
+                    if ota.downloadPercent == nil && ota.installPercent == nil && ota.upgradePercent == nil {
+                        Text("接口尚未上报进度")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    if ota.code == 7 {
+                        Text("版本已出现在接口中，不代表已经安装。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: stale ? "clock.badge.exclamationmark" : "clock")
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let date = ota.sampledAt {
+                            Text("车辆采样：\(date.formatted(date: .abbreviated, time: .standard))")
+                        } else {
+                            Text("车辆采样时间未知")
+                        }
+                        if stale {
+                            Text("显示上次上报的数据，当前状态待确认。")
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .font(.caption2)
+                .foregroundStyle(stale ? tint : .secondary)
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(tint.opacity(0.24), lineWidth: 1)
+            }
+            .accessibilityIdentifier("vehicle.ota.status")
+        }
+    }
+
+    private func otaProgressRow(_ label: String, percent: Double, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(label).font(.subheadline.weight(.medium))
+                Spacer()
+                Text(percent, format: .number.precision(.fractionLength(0...1)))
+                    .font(.title3.monospacedDigit().weight(.semibold))
+                + Text("%").font(.subheadline.weight(.semibold))
+            }
+            ProgressView(value: percent, total: 100)
+                .progressViewStyle(.linear)
+                .tint(tint)
+                .accessibilityLabel(label)
+                .accessibilityValue("\(percent.formatted(.number.precision(.fractionLength(0...1))))%")
+        }
+        .foregroundStyle(tint)
     }
 
     private func specialStatusColor(_ kind: VehicleDashboard.SpecialStatusKind) -> Color {

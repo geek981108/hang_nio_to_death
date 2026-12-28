@@ -113,9 +113,44 @@ private enum VehicleRequestResult<Value: Sendable>: Sendable {
     case cancelled
 }
 
+/// Keep the independent widget observation even if ordinary vehicle status fails
+/// during OTA. The same two existing requests are reused; no extra network call.
+private struct VehicleDashboardRefreshResult: Sendable {
+    let dashboard: VehicleRequestResult<VehicleDashboard>
+    let ota: VehicleOTAObservation?
+}
+
+private func captureDashboardRefresh(_ client: BackendClient) async -> VehicleDashboardRefreshResult {
+    async let status = captureVehicleRequest { try await client.fetchVehicleStatus() }
+    async let widget = captureVehicleRequest { try await client.fetchWidgetInfo() }
+    let (statusResult, widgetResult) = await (status, widget)
+    var observation: VehicleOTAObservation?
+    if case .success(let w) = widgetResult, w.resultCode == "success",
+       let ota = w.data.status.otaStatus, ota.hasData {
+        let candidate = VehicleOTAObservation(vehicleID: w.data.status.vehicleID, status: ota)
+        if case .success(let s) = statusResult, s.resultCode == "success" {
+            if s.data.vehicleID == candidate.vehicleID { observation = candidate }
+        } else {
+            observation = candidate
+        }
+    }
+    let result: VehicleRequestResult<VehicleDashboard>
+    switch (statusResult, widgetResult) {
+    case (.success(let s), .success(let w)):
+        result = await captureVehicleRequest { try client.makeDashboard(status: s, widget: w) }
+    case (.vehicleNotConfigured, _), (_, .vehicleNotConfigured):
+        result = .vehicleNotConfigured
+    case (.cancelled, _), (_, .cancelled):
+        result = .cancelled
+    case (.failure(let message), _), (_, .failure(let message)):
+        result = .failure(message)
+    }
+    return VehicleDashboardRefreshResult(dashboard: result, ota: observation)
+}
+
 private enum VehicleRefreshResult: Sendable {
     case serviceStatus(VehicleRequestResult<BackendServiceStatus>)
-    case dashboard(VehicleRequestResult<VehicleDashboard>)
+    case dashboard(VehicleDashboardRefreshResult)
     case presentation(VehicleRequestResult<VehiclePresentation>)
     case history(VehicleRequestResult<VehicleHistoryRefresh>)
     case trips(VehicleRequestResult<VehicleTripPage>)
@@ -278,9 +313,10 @@ enum VehicleAutoRefreshPolicy {
     static func liveInterval(
         hasActiveOrders: Bool,
         isCharging: Bool,
-        isSwapping: Bool
+        isSwapping: Bool,
+        isWatchingOTA: Bool = false
     ) -> TimeInterval {
-        hasActiveOrders || isCharging || isSwapping ? 15 : 60
+        hasActiveOrders || isCharging || isSwapping || isWatchingOTA ? 15 : 60
     }
 }
 
@@ -349,6 +385,7 @@ extension VehicleDashboard {
             && isSwapping == other.isSwapping
             && isRepairing == other.isRepairing
             && fotaStatusCode == other.fotaStatusCode
+            && otaStatus == other.otaStatus
             && isSVTActive == other.isSVTActive
             && repairSampledAt == other.repairSampledAt
             && fotaPreparingSampledAt == other.fotaPreparingSampledAt
@@ -412,6 +449,8 @@ final class VehicleViewModel: ObservableObject {
     }
 
     @Published private(set) var dashboard: VehicleDashboard?
+    @Published private(set) var otaObservation: VehicleOTAObservation?
+    @Published private(set) var otaObservationUnavailable = false
     @Published private(set) var vehicleProfile: VehicleProfile?
     @Published private(set) var vehicleImageData: Data?
     @Published private(set) var history: [VehicleSnapshot] = []
@@ -556,6 +595,10 @@ final class VehicleViewModel: ObservableObject {
         isVehicleControlConfigured = !settingsStore.controlKey().isEmpty
         if let entry = dashboardCache?.load(matching: configuration.baseURL) {
             dashboard = entry.dashboard
+            if let ota = entry.dashboard.otaStatus, ota.hasData {
+                otaObservation = VehicleOTAObservation(vehicleID: entry.dashboard.vehicleID, status: ota)
+                otaObservationUnavailable = true
+            }
             lastDashboardRefreshAt = entry.savedAt
             isShowingCachedDashboard = true
         }
@@ -635,6 +678,8 @@ final class VehicleViewModel: ObservableObject {
             vehicleImageCache?.clear()
             activeBaseURL = try? settingsStore.configuration().baseURL
             dashboard = nil
+            otaObservation = nil
+            otaObservationUnavailable = false
             vehicleProfile = nil
             vehicleImageData = nil
             vehicleImageETag = nil
@@ -802,18 +847,9 @@ final class VehicleViewModel: ObservableObject {
         activeBaseURL = configuration.baseURL
         let revision = settingsRevision
         let client = client(for: configuration)
-        let result = await captureVehicleRequest { try await client.fetchDashboard() }
+        let result = await captureDashboardRefresh(client)
         guard revision == settingsRevision, !Task.isCancelled else { return }
-        switch result {
-        case .success(let dashboard):
-            needsBackendLogin = false
-            updateDashboardIfNeeded(dashboard)
-        case .vehicleNotConfigured:
-            errorMessage = nil
-            markNeedsBackendLogin()
-        case .failure(let message): errorMessage = message
-        case .cancelled: break
-        }
+        apply(.dashboard(result))
     }
 
     func refresh() async {
@@ -870,7 +906,7 @@ final class VehicleViewModel: ObservableObject {
                 .serviceStatus(await captureVehicleRequest { try await client.fetchServiceStatus() })
             }
             group.addTask {
-                .dashboard(await captureVehicleRequest { try await client.fetchDashboard() })
+                .dashboard(await captureDashboardRefresh(client))
             }
             group.addTask {
                 .presentation(
@@ -939,14 +975,20 @@ final class VehicleViewModel: ObservableObject {
             markNeedsBackendLogin()
         case .serviceStatus(.failure), .serviceStatus(.cancelled):
             break
-        case .dashboard(.success(let dashboard)):
-            needsBackendLogin = false
-            updateDashboardIfNeeded(dashboard)
-        case .dashboard(.vehicleNotConfigured):
-            errorMessage = nil
-            markNeedsBackendLogin()
-        case .dashboard(.failure(let message)):
-            errorMessage = message
+        case .dashboard(let refresh):
+            switch refresh.dashboard {
+            case .success(let dashboard):
+                needsBackendLogin = false
+                updateDashboardIfNeeded(dashboard)
+            case .vehicleNotConfigured:
+                errorMessage = nil
+                markNeedsBackendLogin()
+            case .failure(let message):
+                errorMessage = message
+            case .cancelled:
+                return
+            }
+            updateOTAObservation(refresh.ota)
         case .presentation(.success(let presentation)):
             updateVehiclePresentation(presentation)
         case .presentation(.failure), .presentation(.vehicleNotConfigured):
@@ -985,8 +1027,7 @@ final class VehicleViewModel: ObservableObject {
             markNeedsBackendLogin()
         case .activeServiceOrders(.failure(let message)):
             activeServiceOrdersErrorMessage = message
-        case .dashboard(.cancelled),
-             .presentation(.cancelled),
+        case .presentation(.cancelled),
              .history(.cancelled),
              .trips(.cancelled),
              .chargingSessions(.cancelled),
@@ -1053,6 +1094,26 @@ final class VehicleViewModel: ObservableObject {
                 )
             }
         }
+    }
+
+    private func updateOTAObservation(_ candidate: VehicleOTAObservation?) {
+        let expectedID = dashboard?.vehicleID ?? vehicleProfile?.vehicleID
+        if let existing = otaObservation, let expectedID, existing.vehicleID != expectedID {
+            otaObservation = nil
+        }
+        guard let candidate, expectedID == nil || expectedID == candidate.vehicleID else {
+            if otaObservation != nil { otaObservationUnavailable = true }
+            return
+        }
+        if let existing = otaObservation, existing.vehicleID == candidate.vehicleID,
+           let existingTime = existing.status.sampleTime {
+            guard let candidateTime = candidate.status.sampleTime, candidateTime >= existingTime else {
+                otaObservationUnavailable = true
+                return
+            }
+        }
+        if otaObservation != candidate { otaObservation = candidate }
+        otaObservationUnavailable = false
     }
 
     private func updateDashboardIfNeeded(_ newDashboard: VehicleDashboard) {
@@ -1146,7 +1207,10 @@ final class VehicleViewModel: ObservableObject {
             let seconds = VehicleAutoRefreshPolicy.liveInterval(
                 hasActiveOrders: !activeServiceOrders.isEmpty,
                 isCharging: dashboard?.chargeStateCode == 1,
-                isSwapping: dashboard?.isSwapping == true
+                isSwapping: dashboard?.isSwapping == true,
+                isWatchingOTA: otaObservation.map {
+                    $0.status.code != nil && $0.status.code != 0 && !$0.status.isStale(at: Date())
+                } ?? false
             )
             do {
                 try await Task.sleep(for: .seconds(seconds))
@@ -1293,7 +1357,7 @@ final class VehicleViewModel: ObservableObject {
         activeBaseURL = configuration.baseURL
         let revision = settingsRevision
         let client = client(for: configuration)
-        async let dashboardRequest = captureVehicleRequest { try await client.fetchDashboard() }
+        async let dashboardRequest = captureDashboardRefresh(client)
         async let ordersRequest = captureVehicleRequest {
             try await client.fetchActiveServiceOrders()
         }
