@@ -1302,6 +1302,60 @@ struct NIOPowerSwapAssistTests {
         #expect(page.hasMore)
     }
 
+    @Test func journeyMetricsDecodeRetainingZeroAndMissingValues() throws {
+        let json = """
+        {
+          "id": "example",
+          "started_at": "2026-10-13T05:00:00Z",
+          "ended_at": "2026-10-13T05:53:00Z",
+          "distance_kilometers": 50,
+          "duration_minutes": 53,
+          "start_location": {},
+          "end_location": {},
+          "is_combined": false,
+          "journey_metrics": {
+            "dri_eng_pct": 92, "adas_eng_pct": 1,
+            "hv_ass_eng_pct": 4, "hvh_eng_pct": 0, "lv_ass_eng_pct": 3,
+            "reg_eng_pct": 24, "nop_duration": 300, "nop_odometer": 3.6,
+            "np_odometer": 0, "np_duration": null,
+            "nop_touch_trip_count": -1, "weather_code": "0",
+            "zero_touch": true, "zero_hard_brake": "unknown",
+            "start_soc": 67, "end_soc": 47,
+            "start_remaining_range": 319, "end_remaining_range": 224,
+            "start_dump_energy": 43.1, "end_dump_energy": 29.6
+          }
+        }
+        """
+        let trip = try JSONDecoder().decode(VehicleTrip.self, from: Data(json.utf8))
+        let metrics = try #require(trip.journeyMetrics)
+        #expect(metrics.hasCompleteEnergyBreakdown)
+        #expect(metrics.energyShares == [92, 1, 4, 0, 3])
+        #expect(metrics.regEngPct == 24)
+        #expect(metrics.npOdometer == 0)
+        #expect(metrics.npDuration == nil)
+        #expect(metrics.nopTouchTripCount == nil)
+        #expect(metrics.weatherCode == "0")
+        #expect(metrics.zeroTouch == 1)
+        #expect(metrics.zeroHardBrake == nil)
+        #expect(metrics.startSoc == 67)
+        #expect(metrics.endDumpEnergy == 29.6)
+        #expect(abs((VehicleJourneyMetrics.distanceShare(metrics.nopOdometer, total: 50) ?? -1) - 0.072) < 0.00001)
+        #expect(VehicleJourneyMetrics.distanceShare(metrics.npOdometer, total: 50) == 0)
+        #expect(VehicleJourneyMetrics.distanceShare(51, total: 50) == nil)
+        #expect(VehicleJourneyMetrics.distanceShare(0, total: 0) == nil)
+    }
+
+    @Test func journeyMetricsPartialAndMalformedDoNotFabricateEnergyBreakdown() throws {
+        let json = """
+        {"dri_eng_pct": 0, "adas_eng_pct": "unknown", "hv_ass_eng_pct": -1,
+         "hvh_eng_pct": null, "lv_ass_eng_pct": 110, "reg_eng_pct": 24}
+        """
+        let metrics = try JSONDecoder().decode(VehicleJourneyMetrics.self, from: Data(json.utf8))
+        #expect(!metrics.hasCompleteEnergyBreakdown)
+        #expect(metrics.energyShares == [0, nil, nil, nil, nil])
+        #expect(metrics.regEngPct == 24)
+    }
+
     @Test func ongoingTripDecodesWithoutInventingLocations() throws {
         let payload = """
         {
@@ -1323,6 +1377,7 @@ struct NIOPowerSwapAssistTests {
         #expect(!trip.startLocation.hasDisplayName)
         #expect(!trip.endLocation.hasDisplayName)
         #expect(trip.energyConsumedKWh == nil)
+        #expect(trip.journeyMetrics == nil)
     }
 
     @Test func swapHistoryDecodesOrderBatteryAndPriceDetails() throws {

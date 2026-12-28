@@ -639,6 +639,126 @@ struct VehicleTripLocation: Decodable, Equatable, Sendable {
     }
 }
 
+/// Optional upstream journey statistics. Missing and invalid values are not zero.
+struct VehicleJourneyMetrics: Decodable, Equatable, Sendable {
+    let driEngPct: Double?
+    let adasEngPct: Double?
+    let hvAssEngPct: Double?
+    let hvhEngPct: Double?
+    let lvAssEngPct: Double?
+    let regEngPct: Double?
+    let startDumpEnergy: Double?
+    let endDumpEnergy: Double?
+    let startSoc: Double?
+    let endSoc: Double?
+    let startRemainingRange: Double?
+    let endRemainingRange: Double?
+    let tripAverageDriveConsum: Double?
+    let nopDuration: Double?
+    let npDuration: Double?
+    let nopOdometer: Double?
+    let npOdometer: Double?
+    let nopMileage: Double?
+    let npMileage: Double?
+    let nopFreewayDuration: Double?
+    let nopFreewayOdometer: Double?
+    let nopUrbanDuration: Double?
+    let nopUrbanOdometer: Double?
+    let nopTouchTripCount: Double?
+    let zeroHardBrake: Double?
+    let zeroTouch: Double?
+    let weatherCode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case driEngPct = "dri_eng_pct"
+        case adasEngPct = "adas_eng_pct"
+        case hvAssEngPct = "hv_ass_eng_pct"
+        case hvhEngPct = "hvh_eng_pct"
+        case lvAssEngPct = "lv_ass_eng_pct"
+        case regEngPct = "reg_eng_pct"
+        case startDumpEnergy = "start_dump_energy"
+        case endDumpEnergy = "end_dump_energy"
+        case startSoc = "start_soc"
+        case endSoc = "end_soc"
+        case startRemainingRange = "start_remaining_range"
+        case endRemainingRange = "end_remaining_range"
+        case tripAverageDriveConsum = "trip_average_drive_consum"
+        case nopDuration = "nop_duration"
+        case npDuration = "np_duration"
+        case nopOdometer = "nop_odometer"
+        case npOdometer = "np_odometer"
+        case nopMileage = "nop_mileage"
+        case npMileage = "np_mileage"
+        case nopFreewayDuration = "nop_freeway_duration"
+        case nopFreewayOdometer = "nop_freeway_odometer"
+        case nopUrbanDuration = "nop_urban_duration"
+        case nopUrbanOdometer = "nop_urban_odometer"
+        case nopTouchTripCount = "nop_touch_trip_count"
+        case zeroHardBrake = "zero_hard_brake"
+        case zeroTouch = "zero_touch"
+        case weatherCode = "weather_code"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        func number(_ key: CodingKeys, flag: Bool = false) -> Double? {
+            if let value = try? values.decode(Double.self, forKey: key), value.isFinite, value >= 0 { return value }
+            if let string = try? values.decode(String.self, forKey: key),
+               let value = Double(string), value.isFinite, value >= 0 { return value }
+            if flag, let value = try? values.decode(Bool.self, forKey: key) { return value ? 1 : 0 }
+            return nil
+        }
+        driEngPct = number(.driEngPct)
+        adasEngPct = number(.adasEngPct)
+        hvAssEngPct = number(.hvAssEngPct)
+        hvhEngPct = number(.hvhEngPct)
+        lvAssEngPct = number(.lvAssEngPct)
+        regEngPct = number(.regEngPct)
+        startDumpEnergy = number(.startDumpEnergy)
+        endDumpEnergy = number(.endDumpEnergy)
+        startSoc = number(.startSoc)
+        endSoc = number(.endSoc)
+        startRemainingRange = number(.startRemainingRange)
+        endRemainingRange = number(.endRemainingRange)
+        tripAverageDriveConsum = number(.tripAverageDriveConsum)
+        nopDuration = number(.nopDuration)
+        npDuration = number(.npDuration)
+        nopOdometer = number(.nopOdometer)
+        npOdometer = number(.npOdometer)
+        nopMileage = number(.nopMileage)
+        npMileage = number(.npMileage)
+        nopFreewayDuration = number(.nopFreewayDuration)
+        nopFreewayOdometer = number(.nopFreewayOdometer)
+        nopUrbanDuration = number(.nopUrbanDuration)
+        nopUrbanOdometer = number(.nopUrbanOdometer)
+        nopTouchTripCount = number(.nopTouchTripCount)
+        zeroHardBrake = number(.zeroHardBrake, flag: true)
+        zeroTouch = number(.zeroTouch, flag: true)
+        weatherCode = (try? values.decode(String.self, forKey: .weatherCode))
+            ?? number(.weatherCode).map { String($0) }
+    }
+
+    static func percent(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, (0...100).contains(value) else { return nil }
+        return value
+    }
+
+    var energyShares: [Double?] {
+        [driEngPct, adasEngPct, hvAssEngPct, hvhEngPct, lvAssEngPct].map(Self.percent)
+    }
+
+    var hasCompleteEnergyBreakdown: Bool {
+        let shares = energyShares.compactMap { $0 }
+        return shares.count == 5 && abs(shares.reduce(0, +) - 100) <= 2
+    }
+
+    /// Distances are inferred from upstream odometer fields, not sampled GPS status.
+    static func distanceShare(_ distance: Double?, total: Double) -> Double? {
+        guard let distance, distance.isFinite, total.isFinite, total > 0, distance >= 0, distance <= total else { return nil }
+        return distance / total
+    }
+}
+
 struct VehicleTrip: Decodable, Equatable, Identifiable, Sendable {
     let id: String
     let tripID: String?
@@ -657,6 +777,7 @@ struct VehicleTrip: Decodable, Equatable, Identifiable, Sendable {
     let rapidDecelerationCount: Int?
     let rapidSwerveCount: Int?
     let isCombined: Bool
+    let journeyMetrics: VehicleJourneyMetrics?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -676,6 +797,7 @@ struct VehicleTrip: Decodable, Equatable, Identifiable, Sendable {
         case rapidDecelerationCount = "rapid_deceleration_count"
         case rapidSwerveCount = "rapid_swerve_count"
         case isCombined = "is_combined"
+        case journeyMetrics = "journey_metrics"
     }
 
     init(from decoder: Decoder) throws {
@@ -700,6 +822,7 @@ struct VehicleTrip: Decodable, Equatable, Identifiable, Sendable {
         rapidDecelerationCount = try values.decodeIfPresent(Int.self, forKey: .rapidDecelerationCount)
         rapidSwerveCount = try values.decodeIfPresent(Int.self, forKey: .rapidSwerveCount)
         isCombined = try values.decode(Bool.self, forKey: .isCombined)
+        journeyMetrics = try? values.decode(VehicleJourneyMetrics.self, forKey: .journeyMetrics)
     }
 
     private static func decodeDate(
