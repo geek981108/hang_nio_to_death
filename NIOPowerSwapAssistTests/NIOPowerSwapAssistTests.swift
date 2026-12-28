@@ -2895,6 +2895,98 @@ struct NIOPowerSwapAssistTests {
         #expect(active.showsThirdRowSeats(modelType: "ES8"))
     }
 
+    @Test func telemetryFreshnessSchedulesOnlySemanticBoundaries() {
+        let sample = Date(timeIntervalSince1970: 1_790_000_000)
+        let group = VehicleLiveDetails.Group(numbers: [:], flags: [:], sampledAt: sample)
+        let now = sample.addingTimeInterval(100)
+        let fresh = group.freshnessUpdateDates(from: now)
+        #expect(fresh == [now, sample.addingTimeInterval(300.001)])
+        #expect(group.freshness(at: fresh[1]).hasPrefix("上次上报"))
+        let stale = sample.addingTimeInterval(400)
+        #expect(group.freshnessUpdateDates(from: stale) == [stale])
+        let future = sample.addingTimeInterval(-120)
+        #expect(group.freshnessUpdateDates(from: future) == [
+            future, sample.addingTimeInterval(-60), sample.addingTimeInterval(300.001)
+        ])
+        #expect(group.freshness(at: future) == "采样时间异常")
+        #expect(group.freshness(at: sample.addingTimeInterval(-60)).hasPrefix("采样 "))
+        let missing = VehicleLiveDetails.Group(numbers: [:], flags: [:], sampledAt: nil)
+        #expect(missing.freshnessUpdateDates(from: now) == [now])
+        #expect(missing.freshness(at: now) == "采样时间未知")
+    }
+
+    @Test @MainActor func telemetryCardRenderIdentityDependsOnlyOnItsOwnInputs() throws {
+        let normal = """
+        {"result_code":"success","data":{"vehicle_id":"fixture","tyre_status":{"front_left_wheel_press_bar":2.6,"sample_time":1790000200}}}
+        """
+        let changed = normal.replacingOccurrences(of: "2.6", with: "2.7")
+        let resampled = normal.replacingOccurrences(of: "1790000200", with: "1790000210")
+        func parse(_ text: String) throws -> VehicleLiveDetails {
+            let status = try JSONDecoder().decode(NIOVehicleStatusResponse.self, from: Data(text.utf8))
+            return try #require(status.data.liveDetails)
+        }
+        let details = try parse(normal)
+        let changedDetails = try parse(changed)
+        let resampledDetails = try parse(resampled)
+        let disclosure = VehicleTelemetryDisclosureState()
+        let first = VehicleLiveDetailsCard(details: details, connected: true, modelType: "ET5T", vehicleID: "fixture", disclosure: disclosure)
+        #expect(first == VehicleLiveDetailsCard(details: details, connected: true, modelType: "ET5T", vehicleID: "fixture", disclosure: disclosure))
+        #expect(first != VehicleLiveDetailsCard(details: changedDetails, connected: true, modelType: "ET5T", vehicleID: "fixture", disclosure: disclosure))
+        #expect(first != VehicleLiveDetailsCard(details: resampledDetails, connected: true, modelType: "ET5T", vehicleID: "fixture", disclosure: disclosure))
+        #expect(first != VehicleLiveDetailsCard(details: details, connected: false, modelType: "ET5T", vehicleID: "fixture", disclosure: disclosure))
+        #expect(first != VehicleLiveDetailsCard(details: details, connected: true, modelType: "ES8", vehicleID: "fixture", disclosure: disclosure))
+        #expect(!disclosure.isExpanded(for: "fixture"))
+        disclosure.toggle(for: "fixture")
+        #expect(disclosure.isExpanded(for: "fixture"))
+        #expect(!disclosure.isExpanded(for: "another"))
+        disclosure.toggle(for: "fixture")
+        #expect(!disclosure.isExpanded(for: "fixture"))
+    }
+
+    @Test @MainActor func mapRenderIdentityChangesWhenVisibleMapContentChanges() {
+        let coordinate = VehicleCoordinate(latitude: 31, longitude: 121)
+        let point = VehicleSnapshot(vehicleID: "fixture", sampledAt: Date(timeIntervalSince1970: 100),
+                                    latitude: 31, longitude: 121)
+        let segment = VehiclePathSegment(points: [point], distanceKilometers: 0,
+                                         startTime: point.sampledAt, endTime: point.sampledAt)
+        let base = VehiclePathMap(segments: [segment], visibleSegmentIDs: [segment.id],
+                                  currentCoordinate: coordinate, key: "day")
+        #expect(base == VehiclePathMap(segments: [segment], visibleSegmentIDs: [segment.id],
+                                       currentCoordinate: coordinate, key: "day"))
+        #expect(base != VehiclePathMap(segments: [segment], visibleSegmentIDs: [],
+                                       currentCoordinate: coordinate, key: "day"))
+        #expect(base != VehiclePathMap(segments: [segment], visibleSegmentIDs: [segment.id],
+                                       currentCoordinate: VehicleCoordinate(latitude: 32, longitude: 121), key: "day"))
+        #expect(base != VehiclePathMap(segments: [segment], visibleSegmentIDs: [segment.id],
+                                       samplePoint: point, currentCoordinate: coordinate, key: "day"))
+        #expect(base != VehiclePathMap(segments: [segment], visibleSegmentIDs: [segment.id],
+                                       currentCoordinate: coordinate, key: "other-day"))
+    }
+
+    @Test @MainActor func dashboardAppliesTelemetryOnlyChangesWithoutChangingLegacyState() async throws {
+        let fixture = try VehicleIdentityFixture(vehicleID: "vehicle-a", displayName: "合成车", imageReply: .httpFailure)
+        defer { fixture.cleanUp() }
+        let model = fixture.model()
+        fixture.scenario.setTelemetry(pressure: 2.5, sampleTime: 1790000200)
+        await model.refreshLiveData()
+        let initial = try #require(model.dashboard)
+        #expect(initial.liveDetails?.groups["tyre_status"]?.tyrePressure("front_left") == 2.5)
+
+        fixture.scenario.setTelemetry(pressure: 2.6, sampleTime: 1790000210)
+        await model.refreshLiveData()
+        let changed = try #require(model.dashboard)
+        #expect(changed.liveDetails?.groups["tyre_status"]?.tyrePressure("front_left") == 2.6)
+        #expect(initial.hasSameLegacyDisplayedState(as: changed))
+        #expect(!initial.hasSameDisplayedState(as: changed))
+
+        fixture.scenario.setTelemetry(pressure: 2.6, sampleTime: 1790000220)
+        await model.refreshLiveData()
+        let resampled = try #require(model.dashboard)
+        #expect(resampled.liveDetails?.groups["tyre_status"]?.sampledAt == Date(timeIntervalSince1970: 1790000220))
+        #expect(changed.hasSameLegacyDisplayedState(as: resampled))
+        #expect(!changed.hasSameDisplayedState(as: resampled))
+    }
+
     @Test func liveTelemetryMergesFreshestWholeGroupsAndPreservesMissingValues() throws {
         let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
         let client = BackendClient(configuration: config)
@@ -3581,6 +3673,13 @@ private final class VehicleIdentityScenario: @unchecked Sendable {
     private var imageConditionalETags: [String?] = []
     private var otaFixture: [String: Any]?
     private var normalStatusFails = false
+    private var tyreFixture: [String: Any]?
+
+    func setTelemetry(pressure: Double, sampleTime: Int64) {
+        lock.lock()
+        defer { lock.unlock() }
+        tyreFixture = ["front_left_wheel_press_bar": pressure, "sample_time": sampleTime]
+    }
 
     func setOTA(percent: Int, sampleTime: Int64, normalStatusFails: Bool) {
         lock.lock()
@@ -3633,6 +3732,7 @@ private final class VehicleIdentityScenario: @unchecked Sendable {
             "exterior_status": ["vehicle_state": 2],
             "soc_status": ["soc": 84]
         ]
+        if let tyreFixture { vehicle["tyre_status"] = tyreFixture }
         let body: [String: Any]
         switch path {
         case "/api/v1/vehicle/profile":

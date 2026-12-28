@@ -23,7 +23,7 @@ struct VehicleDetailView: View {
     @State private var showingDebugDiagnostics = false
     @State private var showingSendRouteSheet = false
     @State private var showingSpecialStatusDetail = false
-    @State private var showingLiveDetails = false
+    @State private var telemetryDisclosure = VehicleTelemetryDisclosureState()
 
     private var dailyPaths: [DailyVehiclePath] {
         viewModel.dailyPaths
@@ -101,7 +101,15 @@ struct VehicleDetailView: View {
                     }
                     metricsGrid(dashboard)
                     if let details = dashboard.liveDetails {
-                        liveDetailsCard(details, connected: dashboard.isConnected, modelType: viewModel.vehicleProfile?.modelType)
+                        VehicleLiveDetailsCard(
+                            details: details,
+                            connected: dashboard.isConnected,
+                            modelType: viewModel.vehicleProfile?.modelType,
+                            vehicleID: dashboard.vehicleID,
+                            disclosure: telemetryDisclosure
+                        )
+                        .equatable()
+                        .id(dashboard.vehicleID)
                     }
                     batterySection(dashboard)
                     locationSection(dashboard)
@@ -391,6 +399,7 @@ struct VehicleDetailView: View {
                 isDriving: isDriving,
                 isSceneActive: scenePhase == .active
             )
+                .equatable()
                 .padding(.horizontal, isDriving ? 0 : 4)
                 .padding(.top, isDriving ? 8 : 20)
                 .padding(.bottom, isDriving ? -10 : 16)
@@ -480,15 +489,45 @@ struct VehicleDetailView: View {
         }
     }
 
-    /// Independent OTA card: do not conflate download progress with installed
-    /// firmware or the legacy special-status vehicle-control interlock.
-    private func liveDetailsCard(_ details: VehicleLiveDetails, connected: Bool, modelType: String? = nil) -> some View {
+}
+
+/// The parent owns the reference but does not observe it. Retain expansion
+/// when a lazy stack evicts the card, without publishing to the entire page.
+final class VehicleTelemetryDisclosureState: ObservableObject {
+    @Published private(set) var expandedVehicleID: String?
+
+    func isExpanded(for vehicleID: String) -> Bool { expandedVehicleID == vehicleID }
+
+    func toggle(for vehicleID: String) {
+        expandedVehicleID = isExpanded(for: vehicleID) ? nil : vehicleID
+    }
+}
+
+/// A separate render boundary: parent publishes refresh/OTA/history updates frequently.
+/// Expansion state must not invalidate the parent vehicle page (including MapKit).
+struct VehicleLiveDetailsCard: View, Equatable {
+    let details: VehicleLiveDetails
+    let connected: Bool
+    let modelType: String?
+    let vehicleID: String
+    @ObservedObject var disclosure: VehicleTelemetryDisclosureState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var showingLiveDetails: Bool { disclosure.isExpanded(for: vehicleID) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.details == rhs.details && lhs.connected == rhs.connected
+            && lhs.modelType == rhs.modelType && lhs.vehicleID == rhs.vehicleID
+            && lhs.disclosure === rhs.disclosure
+    }
+
+    var body: some View {
         let tyre = details.groups["tyre_status"]
         let hvac = details.groups["hvac_status"]
         let pressures = VehicleLiveDetails.wheels.compactMap { tyre?.tyrePressure($0) }
-        return VStack(alignment: .leading, spacing: 14) {
+        return LazyVStack(alignment: .leading, spacing: 14) {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) { showingLiveDetails.toggle() }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { disclosure.toggle(for: vehicleID) }
             } label: {
                 HStack(spacing: 12) {
                     Image(systemName: "gauge.with.dots.needle.50percent")
@@ -518,14 +557,14 @@ struct VehicleDetailView: View {
                                 .font(.headline).monospacedDigit()
                             Text(pressures.count == 4 ? "四轮" : "\(pressures.count)/4 轮已上报")
                                 .font(.caption2).foregroundStyle(.secondary)
-                            Text(tyre.freshness(at: Date())).font(.caption2).foregroundStyle(.secondary)
+                            VehicleTelemetryFreshnessText(group: tyre)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if let hvac, let ac = hvac.flags["air_conditioner_on"] {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("空调").font(.caption).foregroundStyle(.secondary)
                             Text(ac ? "开启" : "关闭").font(.headline)
-                            Text(hvac.freshness(at: Date())).font(.caption2).foregroundStyle(.secondary)
+                            VehicleTelemetryFreshnessText(group: hvac)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
@@ -568,10 +607,10 @@ struct VehicleDetailView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("车门、车窗与后视镜").font(.subheadline.weight(.semibold))
                         if let door {
-                            Text("车门 · \(door.freshness(at: Date()))").font(.caption2).foregroundStyle(.secondary)
+                            VehicleTelemetryFreshnessText(group: door, prefix: "车门 · ")
                         }
                         if let window {
-                            Text("车窗 · \(window.freshness(at: Date()))").font(.caption2).foregroundStyle(.secondary)
+                            VehicleTelemetryFreshnessText(group: window, prefix: "车窗 · ")
                         }
                     }
                     .padding(.top, 8)
@@ -597,7 +636,7 @@ struct VehicleDetailView: View {
                             .foregroundStyle(ac ? AppPalette.blue : .secondary)
                         VStack(alignment: .leading, spacing: 3) {
                             Text("空调").font(.subheadline.weight(.semibold))
-                            Text(hvac.freshness(at: Date())).font(.caption2).foregroundStyle(.secondary)
+                            VehicleTelemetryFreshnessText(group: hvac)
                         }
                         Spacer()
                         liveStatusBadge(ac ? "开启" : "关闭", tint: ac ? AppPalette.blue : .secondary)
@@ -647,7 +686,20 @@ struct VehicleDetailView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .nioCard(cornerRadius: 22, padding: 18)
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Shadow only the card's shape, not its entire expanded, tall subtree.
+        // The original card style shadows the composite of every nested label/icon.
+        .background {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(AppPalette.surface)
+                .shadow(color: AppPalette.cardShadow, radius: 10, x: 0, y: 4)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(AppPalette.hairline, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
     }
 
     private func liveGroupHeading(_ label: String, group: VehicleLiveDetails.Group) -> some View {
@@ -655,11 +707,11 @@ struct VehicleDetailView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(label).font(.subheadline.weight(.semibold))
                 Spacer(minLength: 4)
-                Text(group.freshness(at: Date())).font(.caption2).foregroundStyle(.secondary)
+                VehicleTelemetryFreshnessText(group: group)
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(label).font(.subheadline.weight(.semibold))
-                Text(group.freshness(at: Date())).font(.caption2).foregroundStyle(.secondary)
+                VehicleTelemetryFreshnessText(group: group)
             }
         }
         .padding(.top, 8)
@@ -677,7 +729,7 @@ struct VehicleDetailView: View {
                                fields: [(String, String, String)], style: LiveStateStyle) -> some View {
         let available = fields.filter { group.numbers[$0.0] != nil }
         return LazyVGrid(columns: liveColumns, spacing: 8) {
-            ForEach(Array(available.enumerated()), id: \.offset) { _, field in
+            ForEach(available, id: \.0) { field in
                 let value = group.numbers[field.0]
                 let code = group.code(field.0)
                 let status: String = {
@@ -789,7 +841,7 @@ struct VehicleDetailView: View {
                 .foregroundStyle(.secondary)
                 .padding(.top, 3)
                 LazyVGrid(columns: liveColumns, spacing: 8) {
-                    ForEach(Array(rows.flatMap { $0 }.enumerated()), id: \.offset) { _, seat in
+                    ForEach(rows.flatMap { $0 }, id: \.0) { seat in
                         let heat = group.numbers["seat_heat_" + seat.0 + "_sts"]
                         let vent = group.numbers["seat_vent_" + seat.0 + "_sts"]
                         if heat == nil && vent == nil {
@@ -824,6 +876,26 @@ struct VehicleDetailView: View {
         }
     }
 
+}
+
+/// Text-only clock. Update precisely at semantic freshness boundaries, not on
+/// every dashboard event (and never put a Date() tick on the whole card).
+private struct VehicleTelemetryFreshnessText: View {
+    let group: VehicleLiveDetails.Group
+    var prefix: String = ""
+
+    var body: some View {
+        TimelineView(.explicit(group.freshnessUpdateDates(from: Date()))) { _ in
+            Text(prefix + group.freshness(at: Date()))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+extension VehicleDetailView {
+    /// Independent OTA card: do not conflate download progress with installed
+    /// firmware or the legacy special-status vehicle-control interlock.
     private func otaStatusCard(_ ota: VehicleOTAStatus) -> some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
             let stale = ota.isStale(at: context.date) || viewModel.otaObservationUnavailable
@@ -1561,6 +1633,7 @@ struct VehicleDetailView: View {
                     currentCoordinate: coordinate,
                     key: "current-\(coordinate.latitude)-\(coordinate.longitude)"
                 )
+                .equatable()
                 .frame(height: 210)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
@@ -1983,6 +2056,7 @@ struct VehicleDetailView: View {
                         currentCoordinate: Calendar.current.isDateInToday(path.day) ? currentCoordinate : nil,
                         key: path.day.description
                     )
+                    .equatable()
                     .frame(height: 224)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .overlay(alignment: .topLeading) {
@@ -2404,7 +2478,7 @@ private struct AnimatedGIFView: UIViewRepresentable {
     }
 }
 
-private struct VehicleHeroArtwork: View {
+private struct VehicleHeroArtwork: View, Equatable {
     let imageData: Data?
     let fallbackAssetName: String?
     let isDriving: Bool
@@ -2412,6 +2486,13 @@ private struct VehicleHeroArtwork: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.imageData == rhs.imageData
+            && lhs.fallbackAssetName == rhs.fallbackAssetName
+            && lhs.isDriving == rhs.isDriving
+            && lhs.isSceneActive == rhs.isSceneActive
+    }
 
     // Frame the car and its original ground shadow, excluding the large
     // transparent margins of the official 1080 × 675 asset.

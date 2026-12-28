@@ -476,6 +476,17 @@ struct VehicleLiveDetails: Codable, Equatable, Sendable {
                 : "采样 " + sampledAt.formatted(date: .omitted, time: .standard)
         }
 
+        /// Timeline updates only when the displayed freshness category changes.
+        /// Include now for the first appearance and future boundaries for clock skew and staleness.
+        func freshnessUpdateDates(from now: Date) -> [Date] {
+            guard let sampledAt else { return [now] }
+            let boundaries = [
+                sampledAt.addingTimeInterval(-60),
+                sampledAt.addingTimeInterval(300.001)
+            ]
+            return [now] + boundaries.filter { $0 > now }
+        }
+
         /// Applies only to the confirmed heating/ventilation and parking-mode switches.
         /// Door, window, mirror and charger values use their own semantics.
         static func switchLabel(_ value: Double?) -> String {

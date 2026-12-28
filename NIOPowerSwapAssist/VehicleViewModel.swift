@@ -378,6 +378,12 @@ final class UserDefaultsVehicleDashboardCache: VehicleDashboardCaching {
 
 extension VehicleDashboard {
     func hasSameDisplayedState(as other: VehicleDashboard) -> Bool {
+        hasSameLegacyDisplayedState(as: other) && liveDetails == other.liveDetails
+    }
+
+    /// Existing widgets/live activities do not consume the new read-only
+    /// detail fields. Keep their refresh behavior independent from telemetry.
+    func hasSameLegacyDisplayedState(as other: VehicleDashboard) -> Bool {
         vehicleID == other.vehicleID
             && isConnected == other.isConnected
             && stateCode == other.stateCode
@@ -981,7 +987,7 @@ final class VehicleViewModel: ObservableObject {
         case .dashboard(let refresh):
             switch refresh.dashboard {
             case .success(let dashboard):
-                needsBackendLogin = false
+                if needsBackendLogin { needsBackendLogin = false }
                 updateDashboardIfNeeded(dashboard)
             case .vehicleNotConfigured:
                 errorMessage = nil
@@ -1120,7 +1126,7 @@ final class VehicleViewModel: ObservableObject {
     }
 
     private func updateDashboardIfNeeded(_ newDashboard: VehicleDashboard) {
-        isShowingCachedDashboard = false
+        if isShowingCachedDashboard { isShowingCachedDashboard = false }
         lastDashboardRefreshAt = newDashboard.updatedAt
         let cachedIdentityMismatched = [vehicleProfile?.vehicleID, vehicleImageVehicleID]
             .compactMap { $0 }
@@ -1145,8 +1151,10 @@ final class VehicleViewModel: ObservableObject {
             return
         }
         let lockChanged = dashboard?.lockStatusCode != newDashboard.lockStatusCode
+        let legacyChanged = dashboard?.hasSameLegacyDisplayedState(as: newDashboard) != true
         dashboard = newDashboard
-        errorMessage = nil
+        if errorMessage != nil { errorMessage = nil }
+        guard legacyChanged else { return }
         WidgetCenter.shared.reloadAllTimelines()
         if settingsStore === BackendSettingsStore.shared {
             let cacheChanged = newDashboard.lockStatusCode.map {

@@ -1,7 +1,7 @@
 import MapKit
 import SwiftUI
 
-struct VehiclePathMap: View {
+struct VehiclePathMap: View, Equatable {
     let currentCoordinate: VehicleCoordinate?
     let key: String
     let segments: [VehiclePathSegment]
@@ -21,6 +21,16 @@ struct VehiclePathMap: View {
         self.samplePoint = samplePoint
         self.currentCoordinate = currentCoordinate
         self.key = key
+    }
+
+    /// Ignore parent refreshes that do not change the MapKit content. Local
+    /// camera state remains owned by the map and responds normally to gestures.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.currentCoordinate == rhs.currentCoordinate
+            && lhs.key == rhs.key
+            && lhs.segments == rhs.segments
+            && lhs.visibleSegmentIDs == rhs.visibleSegmentIDs
+            && lhs.samplePoint == rhs.samplePoint
     }
 
     static func color(for index: Int) -> Color {
