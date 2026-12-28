@@ -48,6 +48,7 @@ struct VehicleOTAStatus: Codable, Equatable, Sendable {
     let previousVersion: String?
     let downloadPercent: Double?
     let installPercent: Double?
+    /// Raw wire flash_progress, measured per mille (0...1000), not percent.
     let flashProgress: Double?
     let upgradePercent: Double?
     /// Estimated total installation duration, in seconds (not time remaining).
@@ -73,18 +74,18 @@ struct VehicleOTAStatus: Codable, Equatable, Sendable {
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
-        func percent(_ k: CodingKeys) -> Double? {
+        func progressValue(_ k: CodingKeys, maximum: Double = 100) -> Double? {
             let value = (try? c.decode(Double.self, forKey: k)) ?? string(k).flatMap(Double.init)
-            guard let value, value.isFinite, (0...100).contains(value) else { return nil }
+            guard let value, value.isFinite, (0...maximum).contains(value) else { return nil }
             return value
         }
         code = (try? c.decode(Int.self, forKey: .code)) ?? string(.code).flatMap(Int.init)
         reportedVersion = string(.reportedVersion)
         previousVersion = string(.previousVersion)
-        downloadPercent = percent(.downloadPercent)
-        installPercent = percent(.installPercent)
-        flashProgress = percent(.flashProgress)
-        upgradePercent = percent(.upgradePercent)
+        downloadPercent = progressValue(.downloadPercent)
+        installPercent = progressValue(.installPercent)
+        flashProgress = progressValue(.flashProgress, maximum: 1000)
+        upgradePercent = progressValue(.upgradePercent)
         let duration = (try? c.decode(Int64.self, forKey: .totalFlashDurationSeconds))
             ?? string(.totalFlashDurationSeconds).flatMap(Int64.init)
         totalFlashDurationSeconds = duration.flatMap { $0 > 0 ? $0 : nil }
@@ -129,9 +130,15 @@ struct VehicleOTAStatus: Codable, Equatable, Sendable {
             && (totalFlashDurationSeconds != nil || displayedInstallationPercent != nil)
     }
 
-    /// Only code 4 was confirmed to provide flash_progress as installation progress.
+    /// Actual vehicle evidence: flash_progress=90 was 9% in the official app.
+    /// Keep the original thousandths value for Codable/cache round trips.
     var displayedInstallationPercent: Double? {
-        code == 4 ? (flashProgress ?? installPercent) : installPercent
+        code == 4 ? (flashProgress.map { $0 / 10 } ?? installPercent) : installPercent
+    }
+
+    /// Do not round an unfinished percentage to a displayed 100%.
+    static func progressLabelPercent(_ percent: Double) -> Double {
+        percent < 100 && percent > 99.9 ? 99.9 : percent
     }
 
     /// Only the observed installation-phase payload supports this interpretation.

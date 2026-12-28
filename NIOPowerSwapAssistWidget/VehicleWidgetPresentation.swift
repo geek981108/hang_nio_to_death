@@ -42,17 +42,17 @@ struct WidgetOTAInstallation: Decodable, Equatable, Sendable {
           Int64($0.trimmingCharacters(in: .whitespacesAndNewlines))
         }
     }
-    func percentage(_ key: CodingKeys) -> Double? {
+    func progressValue(_ key: CodingKeys, maximum: Double = 100) -> Double? {
       let value = (try? values.decode(Double.self, forKey: key))
         ?? (try? values.decode(String.self, forKey: key)).flatMap {
           Double($0.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-      guard let value, value.isFinite, (0...100).contains(value) else { return nil }
+      guard let value, value.isFinite, (0...maximum).contains(value) else { return nil }
       return value
     }
     code = integer(.code).flatMap(Int.init(exactly:))
     duration = integer(.duration).flatMap { $0 > 0 ? $0 : nil }
-    progress = code == 4 ? (percentage(.flashProgress) ?? percentage(.installPercent)) : percentage(.installPercent)
+    progress = code == 4 ? (progressValue(.flashProgress, maximum: 1000).map { $0 / 10 } ?? progressValue(.installPercent)) : progressValue(.installPercent)
     sampleTime = integer(.sampleTime)
   }
 

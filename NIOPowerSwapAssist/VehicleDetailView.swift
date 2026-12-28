@@ -1013,11 +1013,12 @@ extension VehicleDetailView {
     }
 
     private func otaProgressRow(_ label: String, percent: Double, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let labelPercent = VehicleOTAStatus.progressLabelPercent(percent)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(label).font(.subheadline.weight(.medium))
                 Spacer()
-                Text(percent, format: .number.precision(.fractionLength(0...1)))
+                Text(labelPercent, format: .number.precision(.fractionLength(0...1)))
                     .font(.title3.monospacedDigit().weight(.semibold))
                 + Text("%").font(.subheadline.weight(.semibold))
             }
@@ -1025,7 +1026,7 @@ extension VehicleDetailView {
                 .progressViewStyle(.linear)
                 .tint(tint)
                 .accessibilityLabel(label)
-                .accessibilityValue("\(percent.formatted(.number.precision(.fractionLength(0...1))))%")
+                .accessibilityValue("\(labelPercent.formatted(.number.precision(.fractionLength(0...1))))%")
         }
         .foregroundStyle(tint)
     }
