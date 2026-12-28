@@ -23,6 +23,7 @@ struct VehicleDetailView: View {
     @State private var showingDebugDiagnostics = false
     @State private var showingSendRouteSheet = false
     @State private var showingSpecialStatusDetail = false
+    @State private var showingLiveDetails = false
 
     private var dailyPaths: [DailyVehiclePath] {
         viewModel.dailyPaths
@@ -97,6 +98,9 @@ struct VehicleDetailView: View {
                         activeOrderHomeCard(activeOrder)
                     }
                     metricsGrid(dashboard)
+                    if let details = dashboard.liveDetails {
+                        liveDetailsCard(details, connected: dashboard.isConnected)
+                    }
                     batterySection(dashboard)
                     locationSection(dashboard)
                 } else if viewModel.isConfigured && viewModel.needsBackendLogin {
@@ -465,6 +469,167 @@ struct VehicleDetailView: View {
 
     /// Independent OTA card: do not conflate download progress with installed
     /// firmware or the legacy special-status vehicle-control interlock.
+    private func liveDetailsCard(_ details: VehicleLiveDetails, connected: Bool) -> some View {
+        let tyre = details.groups["tyre_status"]
+        let hvac = details.groups["hvac_status"]
+        let pressures = VehicleLiveDetails.wheels.compactMap { tyre?.tyrePressure($0) }
+        return VStack(alignment: .leading, spacing: 14) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { showingLiveDetails.toggle() }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "gauge.with.dots.needle.50percent")
+                        .font(.title2)
+                        .foregroundStyle(AppPalette.blue)
+                        .frame(width: 42, height: 42)
+                        .background(AppPalette.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("车辆详情").font(.headline).foregroundStyle(.primary)
+                        Text("按车辆上报显示 · 不发送控制指令")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: showingLiveDetails ? "chevron.up" : "chevron.down")
+                        .font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("vehicle.liveDetails.toggle")
+            if !pressures.isEmpty || hvac?.flags["air_conditioner_on"] != nil {
+                HStack(alignment: .top, spacing: 20) {
+                    if let tyre, let low = pressures.min(), let high = pressures.max() {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("胎压").font(.caption).foregroundStyle(.secondary)
+                            Text(low == high ? String(format: "%.1f bar", low)
+                                 : String(format: "%.1f–%.1f bar", low, high))
+                                .font(.headline).monospacedDigit()
+                            Text(pressures.count == 4 ? "四轮" : "\(pressures.count)/4 轮已上报")
+                                .font(.caption2).foregroundStyle(.secondary)
+                            Text(tyre.freshness(at: Date())).font(.caption2).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if let hvac, let ac = hvac.flags["air_conditioner_on"] {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("空调").font(.caption).foregroundStyle(.secondary)
+                            Text(ac ? "开启" : "关闭").font(.headline)
+                            Text(hvac.freshness(at: Date())).font(.caption2).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            if !connected {
+                Label("车辆未连接，以下为上次上报数据", systemImage: "clock")
+                    .font(.caption).foregroundStyle(Color.orange)
+            }
+            if showingLiveDetails {
+                Divider()
+                if let tyre {
+                    liveGroupHeading("轮胎", group: tyre)
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        ForEach(Array(VehicleLiveDetails.wheels.enumerated()), id: \.element) { index, key in
+                            let pressure = tyre.tyrePressure(key)
+                            let temperature = tyre.tyreTemperature(key)
+                            let alarm = tyre.code(key + "_wheel_press_alarm") == 1 || tyre.code(key + "_wheel_temp_alarm") == 1
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(["左前", "右前", "左后", "右后"][index]).font(.caption)
+                                    Spacer(minLength: 4)
+                                    if alarm {
+                                        Label("告警", systemImage: "exclamationmark.triangle.fill")
+                                            .foregroundStyle(Color.orange).font(.caption2)
+                                    }
+                                }
+                                Text(pressure.map { String(format: "%.1f bar", $0) } ?? "—")
+                                    .font(.headline).monospacedDigit()
+                                Text(temperature.map { String(format: "%.0f°C", $0) } ?? "温度未上报")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .padding(12)
+                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                        }
+                    }
+                }
+                if let door = details.groups["door_status"] {
+                    liveGroupHeading("车门", group: door)
+                    ForEach(Array(VehicleLiveDetails.wheels.enumerated()), id: \.element) { index, key in
+                        liveValueRow(["左前", "右前", "左后", "右后"][index],
+                                     VehicleLiveDetails.Group.doorLabel(door.code("door_ajar_" + key + "_status")))
+                    }
+                    liveValueRow("前舱盖", VehicleLiveDetails.Group.doorLabel(door.code("engine_hood_ajar_status")))
+                    liveValueRow("尾门", VehicleLiveDetails.Group.doorLabel(door.code("tailgate_ajar_status")))
+                    if let code = door.code("second_charge_port_ajar_status") {
+                        liveValueRow("第二充电口", VehicleLiveDetails.Group.doorLabel(code))
+                    }
+                }
+                if let window = details.groups["window_status"] {
+                    liveGroupHeading("车窗", group: window)
+                    ForEach(Array(VehicleLiveDetails.wheels.enumerated()), id: \.element) { index, key in
+                        liveValueRow(["左前", "右前", "左后", "右后"][index],
+                                     VehicleLiveDetails.Group.windowLabel(window.code("win_" + key + "_posn")))
+                    }
+                    liveRawRows(window, fields: [("sun_roof_posn", "天窗"), ("mirr_frnt_le_sts", "左后视镜"), ("mirr_frnt_ri_sts", "右后视镜")])
+                }
+                if let heating = details.groups["heating_status"] {
+                    liveGroupHeading("加热与通风", group: heating)
+                    liveRawRows(heating, fields: [
+                        ("btry_warm_up_sts", "电池加热"), ("hv_batt_pre_sts", "电池预热"),
+                        ("steer_wheel_heat_sts", "方向盘加热"),
+                        ("seat_heat_frnt_le_sts", "左前座椅加热"), ("seat_heat_frnt_ri_sts", "右前座椅加热"),
+                        ("seat_heat_re_le_sts", "左后座椅加热"), ("seat_heat_re_ri_sts", "右后座椅加热"),
+                        ("seat_heat_thrd_le_sts", "第三排左加热"), ("seat_heat_thrd_ri_sts", "第三排右加热"),
+                        ("seat_vent_frnt_le_sts", "左前座椅通风"), ("seat_vent_frnt_ri_sts", "右前座椅通风"),
+                        ("seat_vent_re_le_sts", "左后座椅通风"), ("seat_vent_re_ri_sts", "右后座椅通风")
+                    ])
+                }
+                if let modes = details.groups["offcar_mode_status"] {
+                    liveGroupHeading("驻车模式", group: modes)
+                    if let guardCode = modes.code("defender_mode") {
+                        liveValueRow("守卫模式", guardCode == 2 ? "开启" : "状态码 \(guardCode)")
+                    }
+                    liveRawRows(modes, fields: [("camping_mode", "露营模式"), ("pet_mode", "宠物模式"), ("power_hold_mode", "保持供电")])
+                }
+                if let soc = details.groups["soc_status"] {
+                    liveGroupHeading("充放电附加数据", group: soc)
+                    liveRawRows(soc, fields: [("v2l_status", "对外放电状态"), ("charger_type", "充电设备类型")])
+                }
+                if let connection = details.groups["connection_status"] {
+                    liveGroupHeading("连接诊断", group: connection)
+                    ForEach(["adc_connected", "cdc_connected"], id: \.self) { key in
+                        if let value = connection.flags[key] {
+                            liveValueRow(key == "adc_connected" ? "ADC" : "CDC", value ? "已连接" : "未连接")
+                        }
+                    }
+                }
+                Text("未确认含义的状态只展示接口状态码；“—”代表尚未上报。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .nioCard(cornerRadius: 22, padding: 18)
+    }
+
+    private func liveGroupHeading(_ label: String, group: VehicleLiveDetails.Group) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.subheadline.weight(.semibold))
+            Text(group.freshness(at: Date())).font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(.top, 6)
+    }
+
+    private func liveValueRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).multilineTextAlignment(.trailing).monospacedDigit()
+        }
+        .font(.subheadline)
+    }
+
+    private func liveRawRows(_ group: VehicleLiveDetails.Group, fields: [(String, String)]) -> some View {
+        ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
+            if let code = group.code(field.0) { liveValueRow(field.1, "状态码 \(code)") }
+        }
+    }
+
     private func otaStatusCard(_ ota: VehicleOTAStatus) -> some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
             let stale = ota.isStale(at: context.date) || viewModel.otaObservationUnavailable

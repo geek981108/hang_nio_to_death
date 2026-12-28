@@ -26,6 +26,24 @@ const WIDGET_FUNCTIONS: &str =
     "rvs_set_doorlock,rvs_set_air_conditioner,rvs_set_tailgate,rvs_exe_findme";
 const JOURNEY_DETAIL_CONCURRENCY: usize = 4;
 
+fn status_fields(brand: Brand) -> Vec<&'static str> {
+    let mut fields = vec![
+        "offcar_mode_status",
+        "special",
+        "connection",
+        "exterior",
+        "position",
+        "soc",
+        "hvac",
+        "door",
+    ];
+    if brand == Brand::Nio {
+        // Same read-only request; ONVO retains its original field selection.
+        fields.extend(["tyre", "window", "heating"]);
+    }
+    fields
+}
+
 #[derive(Clone)]
 pub struct NioVehicleClient {
     client: Client,
@@ -90,15 +108,10 @@ impl NioVehicleClient {
             self.config.brand.status_origin, self.config.vehicle_id
         );
         let mut url = Url::parse(&raw_url).map_err(|_| VehicleError::InvalidUrl)?;
+        for field in status_fields(self.config.brand.brand) {
+            url.query_pairs_mut().append_pair("field", field);
+        }
         url.query_pairs_mut()
-            .append_pair("field", "offcar_mode_status")
-            .append_pair("field", "special")
-            .append_pair("field", "connection")
-            .append_pair("field", "exterior")
-            .append_pair("field", "position")
-            .append_pair("field", "soc")
-            .append_pair("field", "hvac")
-            .append_pair("field", "door")
             .append_pair("lang", &self.config.language)
             .append_pair("app_id", &self.config.app_id)
             .append_pair("device_id", &self.config.device_id)
@@ -1156,6 +1169,24 @@ fn sign_url_with_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nio_status_requests_extra_telemetry_without_changing_onvo() {
+        let original = [
+            "offcar_mode_status",
+            "special",
+            "connection",
+            "exterior",
+            "position",
+            "soc",
+            "hvac",
+            "door",
+        ];
+        let nio = status_fields(Brand::Nio);
+        assert_eq!(&nio[..original.len()], &original);
+        assert_eq!(&nio[original.len()..], &["tyre", "window", "heating"]);
+        assert_eq!(status_fields(Brand::Onvo), original);
+    }
 
     #[test]
     fn signing_sorts_repeated_query_values() {

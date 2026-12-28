@@ -162,6 +162,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
     let insideTemperature: Double?
     let outsideTemperature: Double?
     let updatedAt: Date
+    let liveDetails: VehicleLiveDetails?
 
     init(
         vehicleID: String,
@@ -192,8 +193,10 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         locationSampledAt: Date?,
         insideTemperature: Double?,
         outsideTemperature: Double?,
-        updatedAt: Date
+        updatedAt: Date,
+        liveDetails: VehicleLiveDetails? = nil
     ) {
+        self.liveDetails = liveDetails
         self.vehicleID = vehicleID
         self.isConnected = isConnected
         self.stateCode = stateCode
@@ -256,6 +259,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         insideTemperature = try container.decodeIfPresent(Double.self, forKey: .insideTemperature)
         outsideTemperature = try container.decodeIfPresent(Double.self, forKey: .outsideTemperature)
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        liveDetails = try? container.decodeIfPresent(VehicleLiveDetails.self, forKey: .liveDetails)
     }
 
     var isFotaActive: Bool {
@@ -375,6 +379,133 @@ struct VehicleCoordinate: Codable, Equatable, Sendable {
     }
 }
 
+/// Only allowlisted read-only telemetry; no raw vehicle identifiers or unrelated payload.
+struct VehicleLiveDetails: Codable, Equatable, Sendable {
+    struct Group: Codable, Equatable, Sendable {
+        let numbers: [String: Double]
+        let flags: [String: Bool]
+        let sampledAt: Date?
+
+        func code(_ key: String) -> Int? {
+            numbers[key].flatMap(Int.init(exactly:))
+        }
+
+        func freshness(at now: Date) -> String {
+            guard let sampledAt else { return "采样时间未知" }
+            if sampledAt > now.addingTimeInterval(60) { return "采样时间异常" }
+            return now.timeIntervalSince(sampledAt) > 300 ? "上次上报 · " + sampledAt.formatted(date: .abbreviated, time: .shortened)
+                : "采样 " + sampledAt.formatted(date: .omitted, time: .standard)
+        }
+
+        static func doorLabel(_ value: Int?) -> String {
+            switch value {
+            case 0: return "打开"
+            case 1: return "关闭"
+            case let value?: return "未知 (\(value))"
+            default: return "—"
+            }
+        }
+
+        static func windowLabel(_ value: Int?) -> String {
+            switch value {
+            case 0, 1: return "关闭"
+            case let value? where (2...100).contains(value): return "打开 (\(value)%)"
+            case let value?: return "未知 (\(value))"
+            default: return "—"
+            }
+        }
+
+        func tyrePressure(_ prefix: String) -> Double? {
+            numbers[prefix + "_wheel_press_bar"].flatMap { $0 > 0 && $0 <= 10 ? $0 : nil }
+        }
+
+        func tyreTemperature(_ prefix: String) -> Double? {
+            numbers[prefix + "_wheel_temp"].flatMap { (-60...150).contains($0) ? $0 : nil }
+        }
+    }
+
+    let groups: [String: Group]
+
+    private struct Key: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(_ value: String) { stringValue = value }
+        init?(stringValue: String) { self.init(stringValue) }
+        init?(intValue: Int) { return nil }
+    }
+
+    static let wheels = ["front_left", "front_right", "rear_left", "rear_right"]
+    private static let numberKeys: [String: [String]] = [
+        "tyre_status": wheels.flatMap { prefix in
+            ["_wheel_press_bar", "_wheel_temp", "_wheel_press_alarm", "_wheel_temp_alarm"].map { prefix + $0 }
+        },
+        "door_status": wheels.map { "door_ajar_" + $0 + "_status" } +
+            ["engine_hood_ajar_status", "tailgate_ajar_status", "second_charge_port_ajar_status"],
+        "window_status": wheels.map { "win_" + $0 + "_posn" } + ["sun_roof_posn", "mirr_frnt_le_sts", "mirr_frnt_ri_sts"],
+        "heating_status": ["btry_warm_up_sts", "hv_batt_pre_sts", "steer_wheel_heat_sts"] +
+            ["frnt_le", "frnt_ri", "re_le", "re_ri", "thrd_le", "thrd_ri"].map { "seat_heat_" + $0 + "_sts" } +
+            ["frnt_le", "frnt_ri", "re_le", "re_ri"].map { "seat_vent_" + $0 + "_sts" },
+        "offcar_mode_status": ["camping_mode", "pet_mode", "defender_mode", "power_hold_mode"],
+        "soc_status": ["lock_soc", "max_chrg_crrnt_set_lim", "v2l_status", "v2l_dischrg_pwr", "charger_type"]
+    ]
+    private static let flagKeys: [String: [String]] = [
+        "hvac_status": ["air_conditioner_on"],
+        "connection_status": ["adc_connected", "cdc_connected"]
+    ]
+
+    init?(telemetry decoder: Decoder) {
+        guard let root = try? decoder.container(keyedBy: Key.self) else { return nil }
+        var result: [String: Group] = [:]
+        for name in Set(Self.numberKeys.keys).union(Self.flagKeys.keys) {
+            guard let group = try? root.nestedContainer(keyedBy: Key.self, forKey: Key(name)) else { continue }
+            func number(_ name: String) -> Double? {
+                let key = Key(name)
+                let value = (try? group.decode(Double.self, forKey: key)) ??
+                    (try? group.decode(String.self, forKey: key)).flatMap(Double.init)
+                return value.flatMap { $0.isFinite ? $0 : nil }
+            }
+            func flag(_ name: String) -> Bool? {
+                let key = Key(name)
+                if let value = try? group.decode(Bool.self, forKey: key) { return value }
+                if let value = number(name), value == 0 || value == 1 { return value == 1 }
+                switch (try? group.decode(String.self, forKey: key))?.lowercased() {
+                case "true": return true
+                case "false": return false
+                default: return nil
+                }
+            }
+            var numbers: [String: Double] = [:]
+            for name in Self.numberKeys[name] ?? [] { numbers[name] = number(name) }
+            var flags: [String: Bool] = [:]
+            for name in Self.flagKeys[name] ?? [] { flags[name] = flag(name) }
+            guard !numbers.isEmpty || !flags.isEmpty else { continue }
+            let sample = number("sample_time") ?? number("event_time") ?? number("update_time")
+            let date = sample.flatMap { raw -> Date? in
+                guard raw > 0 else { return nil }
+                let seconds = raw >= 10_000_000_000 ? raw / 1000 : raw
+                guard seconds < 253_402_300_800 else { return nil }
+                return Date(timeIntervalSince1970: seconds)
+            }
+            result[name] = Group(numbers: numbers, flags: flags, sampledAt: date)
+        }
+        guard !result.isEmpty else { return nil }
+        groups = result
+    }
+
+    private init(groups: [String: Group]) { self.groups = groups }
+
+    /// Select a complete group, not individual fields from different vehicle samples.
+    static func merge(status: Self?, widget: Self?) -> Self? {
+        var groups = widget?.groups ?? [:]
+        for (name, group) in status?.groups ?? [:] {
+            if let existing = groups[name], let time = existing.sampledAt,
+               group.sampledAt.map({ $0 < time }) ?? true { continue }
+            groups[name] = group
+        }
+        return groups.isEmpty ? nil : Self(groups: groups)
+    }
+}
+
 struct NIOVehicleStatusResponse: Decodable, Sendable {
     let resultCode: String
     let serverTime: Int64?
@@ -394,6 +525,7 @@ struct NIOVehicleStatusResponse: Decodable, Sendable {
         let positionStatus: PositionStatus?
         let socStatus: NIOWidgetInfoResponse.SOCStatus?
         let hvacStatus: HVACStatus?
+        let liveDetails: VehicleLiveDetails?
 
         enum CodingKeys: String, CodingKey {
             case vehicleID = "vehicle_id"
@@ -403,6 +535,18 @@ struct NIOVehicleStatusResponse: Decodable, Sendable {
             case positionStatus = "position_status"
             case socStatus = "soc_status"
             case hvacStatus = "hvac_status"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            vehicleID = try c.decode(String.self, forKey: .vehicleID)
+            connectionStatus = try c.decodeIfPresent(ConnectionStatus.self, forKey: .connectionStatus)
+            exteriorStatus = try c.decodeIfPresent(ExteriorStatus.self, forKey: .exteriorStatus)
+            specialStatus = try c.decodeIfPresent(SpecialStatus.self, forKey: .specialStatus)
+            positionStatus = try c.decodeIfPresent(PositionStatus.self, forKey: .positionStatus)
+            socStatus = try c.decodeIfPresent(NIOWidgetInfoResponse.SOCStatus.self, forKey: .socStatus)
+            hvacStatus = try c.decodeIfPresent(HVACStatus.self, forKey: .hvacStatus)
+            liveDetails = VehicleLiveDetails(telemetry: decoder)
         }
     }
 
@@ -572,6 +716,7 @@ struct NIOWidgetInfoResponse: Decodable, Sendable {
         let otaStatus: VehicleOTAStatus?
         let socStatus: SOCStatus?
         let doorStatus: DoorStatus?
+        let liveDetails: VehicleLiveDetails?
 
         enum CodingKeys: String, CodingKey {
             case vehicleID = "vehicle_id"
@@ -590,6 +735,7 @@ struct NIOWidgetInfoResponse: Decodable, Sendable {
             specialStatus = try c.decodeIfPresent(NIOVehicleStatusResponse.SpecialStatus.self, forKey: .specialStatus)
             socStatus = try c.decodeIfPresent(SOCStatus.self, forKey: .socStatus)
             doorStatus = try c.decodeIfPresent(DoorStatus.self, forKey: .doorStatus)
+            liveDetails = VehicleLiveDetails(telemetry: decoder)
             // An absent or malformed OTA object must not break the other widgets.
             otaStatus = try? c.decodeIfPresent(VehicleOTAStatus.self, forKey: .otaStatus)
         }
@@ -3332,7 +3478,8 @@ struct BackendClient: Sendable {
             locationSampledAt: position?.sampleTime.flatMap(Self.dateFromUnixTimestamp),
             insideTemperature: status.data.hvacStatus?.temperature,
             outsideTemperature: status.data.hvacStatus?.outsideTemperature,
-            updatedAt: Date()
+            updatedAt: Date(),
+            liveDetails: VehicleLiveDetails.merge(status: status.data.liveDetails, widget: widgetStatus.liveDetails)
         )
     }
 

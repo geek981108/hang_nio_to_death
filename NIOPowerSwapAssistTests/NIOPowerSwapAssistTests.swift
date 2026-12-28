@@ -2868,6 +2868,51 @@ struct NIOPowerSwapAssistTests {
         #expect(afterDelete.map(\.name) == ["周末回家"])
     }
 
+    @Test func liveTelemetryMergesFreshestWholeGroupsAndPreservesMissingValues() throws {
+        let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
+        let client = BackendClient(configuration: config)
+        let normal = """
+        {"result_code":"success","data":{"vehicle_id":"fixture","hvac_status":{"temperature":15,"air_conditioner_on":false,"sample_time":1790000100},
+         "tyre_status":{"front_left_wheel_press_bar":"2.6","front_right_wheel_press_bar":-1,"rear_left_wheel_temp":-2147483648,"rear_right_wheel_press_bar":2.7,"sample_time":1790000200000},
+         "door_status":{"door_ajar_front_left_status":0,"door_ajar_front_right_status":1,"door_ajar_rear_right_status":9},
+         "window_status":{"win_front_left_posn":30,"win_rear_left_posn":255},"heating_status":"malformed"}}
+        """
+        let widget = """
+        {"result_code":"success","data":{"status":{"vehicle_id":"fixture",
+         "tyre_status":{"front_left_wheel_press_bar":2.9,"front_right_wheel_press_bar":2.8,"sample_time":1790000100000},
+         "hvac_status":{"air_conditioner_on":true,"sample_time":1790000300000},"offcar_mode_status":{"defender_mode":2,"event_time":1790000010},
+         "heating_status":{"steer_wheel_heat_sts":0,"seat_heat_frnt_le_sts":"invalid","account_id":"not allowed"}}}}
+        """
+        let status = try JSONDecoder().decode(NIOVehicleStatusResponse.self, from: Data(normal.utf8))
+        let fallback = try JSONDecoder().decode(NIOWidgetInfoResponse.self, from: Data(widget.utf8))
+        let dashboard = try client.makeDashboard(status: status, widget: fallback)
+        let details = try #require(dashboard.liveDetails)
+        let tyre = try #require(details.groups["tyre_status"])
+        #expect(tyre.tyrePressure("front_left") == 2.6)
+        #expect(tyre.tyrePressure("front_right") == nil)
+        #expect(tyre.tyreTemperature("rear_left") == nil)
+        #expect(tyre.sampledAt == Date(timeIntervalSince1970: 1790000200))
+        #expect(tyre.freshness(at: Date(timeIntervalSince1970: 1790000700)).hasPrefix("上次上报"))
+        #expect(details.groups["hvac_status"]?.flags["air_conditioner_on"] == true)
+        #expect(details.groups["heating_status"]?.code("steer_wheel_heat_sts") == 0)
+        #expect(details.groups["heating_status"]?.code("seat_heat_frnt_le_sts") == nil)
+        #expect(details.groups["heating_status"]?.numbers["account_id"] == nil)
+        #expect(details.groups["offcar_mode_status"]?.code("defender_mode") == 2)
+        #expect(VehicleLiveDetails.Group.doorLabel(details.groups["door_status"]?.code("door_ajar_front_left_status")) == "打开")
+        #expect(VehicleLiveDetails.Group.doorLabel(details.groups["door_status"]?.code("door_ajar_front_right_status")) == "关闭")
+        #expect(VehicleLiveDetails.Group.doorLabel(details.groups["door_status"]?.code("door_ajar_rear_right_status")) == "未知 (9)")
+        #expect(VehicleLiveDetails.Group.doorLabel(details.groups["door_status"]?.code("door_ajar_rear_left_status")) == "—")
+        #expect(VehicleLiveDetails.Group.windowLabel(details.groups["window_status"]?.code("win_front_left_posn")) == "打开 (30%)")
+        #expect(VehicleLiveDetails.Group.windowLabel(details.groups["window_status"]?.code("win_rear_left_posn")) == "未知 (255)")
+        let encoded = try JSONEncoder().encode(dashboard)
+        let cached = try JSONDecoder().decode(VehicleDashboard.self, from: encoded)
+        #expect(cached.liveDetails == details)
+        var old = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        old.removeValue(forKey: "liveDetails")
+        let oldCached = try JSONDecoder().decode(VehicleDashboard.self, from: JSONSerialization.data(withJSONObject: old))
+        #expect(oldCached.liveDetails == nil)
+    }
+
     @Test func otaWidgetDecodesRealDownloadShapeWithoutChangingDrivingState() throws {
         let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
         let client = BackendClient(configuration: config)
