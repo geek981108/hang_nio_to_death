@@ -2581,6 +2581,91 @@ struct NIOPowerSwapAssistTests {
         )
     }
 
+    @Test func navigationShortcutResolvesPOIsAndFavoritesWithoutInventingCoordinates() throws {
+        let destination = SendRoutePoiInput(name: "目的地", address: "天津某路", latitude: 39.02, longitude: 117.71, resourceID: "PS-FIXTURE")
+        let entity = try #require(NavigationDestinationEntity.poi(destination))
+        let resolved = try #require(NavigationShortcutRoute.resolve(id: entity.id, presets: [], includeChargeStops: true))
+        #expect(resolved.poiList.count == 1)
+        #expect(resolved.poiList.last?.stationType == .dest)
+        #expect(resolved.poiList.last?.resourceID == "PS-FIXTURE")
+        #expect(resolved.defaultPayload.autoPlan == true)
+        #expect(resolved.defaultPayload.includeChargeStops == true)
+        #expect(NavigationShortcutRoute.resolve(id: "poi:bad", presets: [], includeChargeStops: true) == nil)
+        let invalid = SendRoutePoiInput(name: "无坐标", latitude: 0, longitude: 0)
+        #expect(NavigationDestinationEntity.poi(invalid) == nil)
+        let preset = SavedRoutePreset(name: "回家",
+                                      customOrigin: SendRoutePoiInput(name: "起点", latitude: 39.01, longitude: 117.7),
+                                      waypoints: [SendRoutePoiInput(name: "途经点", latitude: 39.03, longitude: 117.73)],
+                                      destination: destination, enableEnergyPlanning: false)
+        let favorite = NavigationDestinationEntity.favorite(preset)
+        let savedRoute = try #require(NavigationShortcutRoute.resolve(id: favorite.id, presets: [preset], includeChargeStops: true))
+        #expect(savedRoute.poiList.map(\.stationType) == [.orig, .waypoint, .dest])
+        #expect(savedRoute.defaultPayload.includeChargeStops == false)
+        #expect(savedRoute.favoriteID == preset.id)
+        #expect(NavigationShortcutRoute.resolve(id: favorite.id, presets: [], includeChargeStops: true) == nil)
+    }
+
+    @Test func navigationShortcutDirectSendAndUpstreamConfirmationUseExactRequests() async throws {
+        let destination = SendRoutePoiInput(name: "测试目的地", latitude: 39.02, longitude: 117.71)
+        let entity = try #require(NavigationDestinationEntity.poi(destination))
+        let route = try #require(NavigationShortcutRoute.resolve(id: entity.id, presets: [], includeChargeStops: true))
+        let direct = try NavigationShortcutFixture(replies: [
+            "/api/v1/vehicle/route/switch": #"{"enabled":true}"#,
+            "/api/v1/vehicle/route/send": #"{"status":"completed","result_code":"success"}"#
+        ])
+        defer { direct.cleanUp() }
+        let directResult = try await NavigationShortcutExecutor.execute(
+            route: route, client: direct.client,
+            choose: { _, _ in Issue.record("No popup should require a choice"); return nil },
+            verifyConfiguration: {}
+        )
+        #expect(directResult.contains("测试目的地"))
+        #expect(direct.paths == ["/api/v1/vehicle/route/switch", "/api/v1/vehicle/route/send"])
+
+        let popupJSON = #"{"status":"confirmation_required","result_code":"success","confirmation_token":"fixture-token","popup_message":{"content":"请选择发送方式","left_btn_text":"从起点发送","left_btn_action":3,"right_btn_text":"就近发送","right_btn_action":7}}"#
+        let popup = try NavigationShortcutFixture(replies: [
+            "/api/v1/vehicle/route/switch": #"{"enabled":true}"#,
+            "/api/v1/vehicle/route/send": popupJSON,
+            "/api/v1/vehicle/route/send/confirm": #"{"status":"completed","result_code":"success"}"#
+        ])
+        defer { popup.cleanUp() }
+        _ = try await NavigationShortcutExecutor.execute(
+            route: route, client: popup.client,
+            choose: { message, choices in
+                #expect(message.content == "请选择发送方式")
+                #expect(choices.map(\.action) == [3, 7])
+                return 7
+            }, verifyConfiguration: {}
+        )
+        #expect(popup.paths == ["/api/v1/vehicle/route/switch", "/api/v1/vehicle/route/send", "/api/v1/vehicle/route/send/confirm"])
+        let canceled = try NavigationShortcutFixture(replies: [
+            "/api/v1/vehicle/route/switch": #"{"enabled":true}"#,
+            "/api/v1/vehicle/route/send": popupJSON
+        ])
+        defer { canceled.cleanUp() }
+        do {
+            _ = try await NavigationShortcutExecutor.execute(
+                route: route, client: canceled.client, choose: { _, _ in nil }, verifyConfiguration: {}
+            )
+            Issue.record("Canceled confirmation must not send")
+        } catch {
+            #expect(error is NavigationShortcutError)
+        }
+        #expect(canceled.paths == ["/api/v1/vehicle/route/switch", "/api/v1/vehicle/route/send"])
+
+        let disabled = try NavigationShortcutFixture(replies: ["/api/v1/vehicle/route/switch": #"{"enabled":false}"#])
+        defer { disabled.cleanUp() }
+        do {
+            _ = try await NavigationShortcutExecutor.execute(
+                route: route, client: disabled.client, choose: { _, _ in nil }, verifyConfiguration: {}
+            )
+            Issue.record("Disabled switch must block route send")
+        } catch {
+            #expect(error is NavigationShortcutError)
+        }
+        #expect(disabled.paths == ["/api/v1/vehicle/route/switch"])
+    }
+
     @Test func sendRouteToVehicleRequestsValidationAndResponseDecoding() throws {
         let config = try BackendConfiguration(
             baseURLString: "https://backend.example.com",
@@ -4141,4 +4226,75 @@ private final class RefreshURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() { work?.cancel() }
+}
+
+
+private final class NavigationShortcutFixture: @unchecked Sendable {
+    let client: BackendClient
+    private let key: String
+    private let session: URLSession
+    private let lock = NSLock()
+    private let replies: [String: String]
+    private var capturedPaths: [String] = []
+
+    init(replies: [String: String]) throws {
+        self.replies = replies
+        key = UUID().uuidString
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [NavigationShortcutURLProtocol.self]
+        session = URLSession(configuration: configuration)
+        client = BackendClient(configuration: try BackendConfiguration(baseURLString: "https://navigation-fixture.invalid", apiKey: key), session: session)
+        NavigationShortcutURLProtocol.register(self, key: key)
+    }
+
+    var paths: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return capturedPaths
+    }
+
+    func reply(_ path: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        capturedPaths.append(path)
+        return replies[path]
+    }
+
+    func cleanUp() {
+        session.invalidateAndCancel()
+        NavigationShortcutURLProtocol.unregister(key: key)
+    }
+}
+
+private final class NavigationShortcutURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var fixtures: [String: NavigationShortcutFixture] = [:]
+
+    static func register(_ fixture: NavigationShortcutFixture, key: String) {
+        lock.lock(); defer { lock.unlock() }
+        fixtures["Bearer " + key] = fixture
+    }
+
+    static func unregister(key: String) {
+        lock.lock(); defer { lock.unlock() }
+        fixtures.removeValue(forKey: "Bearer " + key)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        let fixture = Self.fixtures[request.value(forHTTPHeaderField: "Authorization") ?? ""]
+        Self.lock.unlock()
+        guard let url = request.url, let json = fixture?.reply(url.path) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(json.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
