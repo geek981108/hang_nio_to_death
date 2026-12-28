@@ -321,6 +321,48 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         !activeSpecialStatuses.isEmpty
     }
 
+    /// The exterior vehicle_state=4 also occurs during OTA. Do not interpret
+    /// it as a swap without the independent special_status.swapping flag.
+    /// The independent OTA observation may be newer than the dashboard.
+    func confirmedOTAInstallation(
+        at now: Date,
+        observation: VehicleOTAObservation?,
+        observationUnavailable: Bool
+    ) -> VehicleOTAStatus? {
+        guard !observationUnavailable, let observation,
+              observation.vehicleID == vehicleID else { return nil }
+        let status = observation.status
+        return status.isObservedInstallationPhase && !status.isStale(at: now) ? status : nil
+    }
+
+    func vehicleStateLabel(
+        at now: Date,
+        otaObservation: VehicleOTAObservation?,
+        otaUnavailable: Bool
+    ) -> String {
+        let installation = confirmedOTAInstallation(
+            at: now, observation: otaObservation, observationUnavailable: otaUnavailable
+        )
+        // Preserve explicit special states and never let inferred OTA mask a confirmed swap.
+        if isSVTActive { return "防盗追踪中" }
+        if isRepairing { return "维修中" }
+        if isFotaActive {
+            if let installation { return installation.code == 3 ? "安装准备中" : "系统升级中" }
+            return fotaPreparingCountdownSeconds != nil ? "准备系统升级" : "系统升级中"
+        }
+        if isSwapping { return "正在换电" }
+        if let installation {
+            return installation.code == 3 ? "安装准备中" : "系统升级中"
+        }
+        switch stateCode {
+        case 1: return "行驶中"
+        case 2: return "已驻车"
+        case 3: return "充电中"
+        case 4: return "车辆状态待确认 (4)"
+        default: return isConnected ? "车辆在线" : "车辆离线"
+        }
+    }
+
     /// Vehicle is actively driving when stateCode == 1 and not in swap/repair/FOTA special modes.
     var isDriving: Bool {
         !isSwapping && !isRepairing && !isFotaActive && stateCode == 1

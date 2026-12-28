@@ -90,7 +90,9 @@ struct VehicleDetailView: View {
                     otaStatusCard(ota.status)
                 }
                 if let dashboard = viewModel.dashboard {
-                    statusHero(dashboard)
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        statusHero(dashboard, now: context.date)
+                    }
                     if let ota = viewModel.otaObservation, ota.status.code == 0 {
                         otaStatusCard(ota.status)
                     }
@@ -281,18 +283,29 @@ struct VehicleDetailView: View {
         }
     }
 
-    private func statusHero(_ dashboard: VehicleDashboard) -> some View {
+    private func statusHero(_ dashboard: VehicleDashboard, now: Date) -> some View {
         let vehicleTitle = viewModel.vehicleTitle
         let vehicleColor = viewModel.vehicleColorLabel
+        let otaUnavailable = viewModel.otaObservationUnavailable
+        let confirmedInstallation = dashboard.confirmedOTAInstallation(
+            at: now, observation: viewModel.otaObservation, observationUnavailable: otaUnavailable
+        )
+        let statusLabel = dashboard.vehicleStateLabel(
+            at: now, otaObservation: viewModel.otaObservation, otaUnavailable: otaUnavailable
+        )
+        let isDriving = dashboard.isDriving && confirmedInstallation == nil
         let isActiveState = dashboard.hasActiveSpecialStatus
-            || dashboard.isDriving
+            || confirmedInstallation != nil
+            || isDriving
             || dashboard.chargeStateCode == 1
         let statusDotColor: Color = {
             if let special = dashboard.primarySpecialStatus {
                 return specialStatusColor(special)
             }
+            if confirmedInstallation != nil { return AppPalette.violet }
+            if dashboard.stateCode == 4 { return AppPalette.amber }
             if dashboard.chargeStateCode == 1 { return AppPalette.green }
-            if dashboard.isDriving { return AppPalette.blue }
+            if isDriving { return AppPalette.blue }
             return dashboard.isConnected ? AppPalette.green : .secondary
         }()
         let canToggleLock = viewModel.isVehicleControlConfigured
@@ -312,7 +325,7 @@ struct VehicleDetailView: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     LivePulseDot(color: statusDotColor, size: 7, isPulsing: true)
-                                    Text(vehicleStateLabel(dashboard))
+                                    Text(statusLabel)
                                         .fontWeight(.semibold)
                                         .foregroundStyle(statusDotColor)
                                     Image(systemName: "chevron.right")
@@ -324,10 +337,10 @@ struct VehicleDetailView: View {
                                 .background(statusDotColor.opacity(0.12), in: Capsule())
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
-                            .accessibilityLabel("\(vehicleStateLabel(dashboard))，查看详情")
+                            .accessibilityLabel("\(statusLabel)，查看详情")
                         } else {
                             LivePulseDot(color: statusDotColor, size: 7, isPulsing: isActiveState)
-                            Text(vehicleStateLabel(dashboard))
+                            Text(statusLabel)
                                 .fontWeight(isActiveState ? .semibold : .regular)
                                 .foregroundStyle(isActiveState ? statusDotColor : .secondary)
                         }
@@ -375,12 +388,12 @@ struct VehicleDetailView: View {
             VehicleHeroArtwork(
                 imageData: viewModel.vehicleImageData,
                 fallbackAssetName: viewModel.vehicleProfile?.bundledArtworkAssetName,
-                isDriving: dashboard.isDriving,
+                isDriving: isDriving,
                 isSceneActive: scenePhase == .active
             )
-                .padding(.horizontal, dashboard.isDriving ? 0 : 4)
-                .padding(.top, dashboard.isDriving ? 8 : 20)
-                .padding(.bottom, dashboard.isDriving ? -10 : 16)
+                .padding(.horizontal, isDriving ? 0 : 4)
+                .padding(.top, isDriving ? 8 : 20)
+                .padding(.bottom, isDriving ? -10 : 16)
                 .contentShape(Rectangle())
                 .onTapGesture(count: 5) {
                     showingDebugDiagnostics = true
@@ -389,7 +402,7 @@ struct VehicleDetailView: View {
                     heroAccessibilityLabel(
                         vehicleTitle: vehicleTitle,
                         vehicleColor: vehicleColor,
-                        isDriving: dashboard.isDriving
+                        isDriving: isDriving
                     )
                 )
                 .accessibilityHint("连续点击五次打开诊断页面")
@@ -423,7 +436,7 @@ struct VehicleDetailView: View {
             }
             .zIndex(1)
         }
-        .background(heroCardBackground(isDriving: dashboard.isDriving, statusDotColor: statusDotColor))
+        .background(heroCardBackground(isDriving: isDriving, statusDotColor: statusDotColor))
         .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 30, style: .continuous)
@@ -2119,22 +2132,6 @@ struct VehicleDetailView: View {
         "\(formatDate(date)) \(formatTime(date))"
     }
 
-
-    private func vehicleStateLabel(_ dashboard: VehicleDashboard) -> String {
-        if let special = dashboard.primarySpecialStatus {
-            if special == .fota && dashboard.fotaPreparingCountdownSeconds != nil {
-                return "准备系统升级"
-            }
-            return specialStatusShortLabel(special)
-        }
-        switch dashboard.stateCode {
-        case 1: return "行驶中"
-        case 2: return "已驻车"
-        case 3: return "充电中"
-        case 4: return "换电中"
-        default: return dashboard.isConnected ? "车辆在线" : "车辆离线"
-        }
-    }
 
     private func heroAccessibilityLabel(
         vehicleTitle: String,
