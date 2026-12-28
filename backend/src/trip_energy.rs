@@ -468,6 +468,7 @@ mod tests {
             rapid_deceleration_count: None,
             rapid_swerve_count: None,
             is_combined: false,
+            journey_metrics: None,
         }
     }
 

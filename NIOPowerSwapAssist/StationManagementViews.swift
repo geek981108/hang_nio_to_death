@@ -962,6 +962,7 @@ struct NearbyStationsSheetView: View {
                         stationType: .dest
                     )
                 )
+                .equatable()
             }
         }
     }

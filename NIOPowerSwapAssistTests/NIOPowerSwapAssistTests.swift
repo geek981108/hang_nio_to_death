@@ -1302,6 +1302,60 @@ struct NIOPowerSwapAssistTests {
         #expect(page.hasMore)
     }
 
+    @Test func journeyMetricsDecodeRetainingZeroAndMissingValues() throws {
+        let json = """
+        {
+          "id": "example",
+          "started_at": "2026-10-13T05:00:00Z",
+          "ended_at": "2026-10-13T05:53:00Z",
+          "distance_kilometers": 50,
+          "duration_minutes": 53,
+          "start_location": {},
+          "end_location": {},
+          "is_combined": false,
+          "journey_metrics": {
+            "dri_eng_pct": 92, "adas_eng_pct": 1,
+            "hv_ass_eng_pct": 4, "hvh_eng_pct": 0, "lv_ass_eng_pct": 3,
+            "reg_eng_pct": 24, "nop_duration": 300, "nop_odometer": 3.6,
+            "np_odometer": 0, "np_duration": null,
+            "nop_touch_trip_count": -1, "weather_code": "0",
+            "zero_touch": true, "zero_hard_brake": "unknown",
+            "start_soc": 67, "end_soc": 47,
+            "start_remaining_range": 319, "end_remaining_range": 224,
+            "start_dump_energy": 43.1, "end_dump_energy": 29.6
+          }
+        }
+        """
+        let trip = try JSONDecoder().decode(VehicleTrip.self, from: Data(json.utf8))
+        let metrics = try #require(trip.journeyMetrics)
+        #expect(metrics.hasCompleteEnergyBreakdown)
+        #expect(metrics.energyShares == [92, 1, 4, 0, 3])
+        #expect(metrics.regEngPct == 24)
+        #expect(metrics.npOdometer == 0)
+        #expect(metrics.npDuration == nil)
+        #expect(metrics.nopTouchTripCount == nil)
+        #expect(metrics.weatherCode == "0")
+        #expect(metrics.zeroTouch == 1)
+        #expect(metrics.zeroHardBrake == nil)
+        #expect(metrics.startSoc == 67)
+        #expect(metrics.endDumpEnergy == 29.6)
+        #expect(abs((VehicleJourneyMetrics.distanceShare(metrics.nopOdometer, total: 50) ?? -1) - 0.072) < 0.00001)
+        #expect(VehicleJourneyMetrics.distanceShare(metrics.npOdometer, total: 50) == 0)
+        #expect(VehicleJourneyMetrics.distanceShare(51, total: 50) == nil)
+        #expect(VehicleJourneyMetrics.distanceShare(0, total: 0) == nil)
+    }
+
+    @Test func journeyMetricsPartialAndMalformedDoNotFabricateEnergyBreakdown() throws {
+        let json = """
+        {"dri_eng_pct": 0, "adas_eng_pct": "unknown", "hv_ass_eng_pct": -1,
+         "hvh_eng_pct": null, "lv_ass_eng_pct": 110, "reg_eng_pct": 24}
+        """
+        let metrics = try JSONDecoder().decode(VehicleJourneyMetrics.self, from: Data(json.utf8))
+        #expect(!metrics.hasCompleteEnergyBreakdown)
+        #expect(metrics.energyShares == [0, nil, nil, nil, nil])
+        #expect(metrics.regEngPct == 24)
+    }
+
     @Test func ongoingTripDecodesWithoutInventingLocations() throws {
         let payload = """
         {
@@ -1323,6 +1377,7 @@ struct NIOPowerSwapAssistTests {
         #expect(!trip.startLocation.hasDisplayName)
         #expect(!trip.endLocation.hasDisplayName)
         #expect(trip.energyConsumedKWh == nil)
+        #expect(trip.journeyMetrics == nil)
     }
 
     @Test func swapHistoryDecodesOrderBatteryAndPriceDetails() throws {
@@ -1367,6 +1422,40 @@ struct NIOPowerSwapAssistTests {
         #expect(event.estimatedEnergyKWh == 55.2)
         #expect(event.priceAmount == 12.5)
         #expect(event.paymentItems.first?.name == "换电服务费")
+        #expect(event.receipt == nil)
+    }
+
+    @Test func swapReceiptPreservesExplicitZeroAndFalse() throws {
+        let payload = """
+        {
+          "id": "qa-swap",
+          "status": "confirmed",
+          "occurred_at": "2026-10-09T09:10:00Z",
+          "price_amount": 25,
+          "price_currency": "CNY",
+          "energy_source": "order_detail",
+          "battery_source": "unknown",
+          "confidence": "high",
+          "receipt": {
+            "is_paid": false, "is_free_swap": false,
+            "origin_price_cny": 25, "actual_price_cny": 0,
+            "coupon_electricity_discount_cny": 10,
+            "coupon_service_discount_cny": 15
+          }
+        }
+        """
+        let event = try JSONDecoder().decode(SwapEvent.self, from: Data(payload.utf8))
+        let receipt = try #require(event.receipt)
+        #expect(receipt.isPaid == false)
+        #expect(receipt.isFreeSwap == false)
+        #expect(receipt.actualPriceCNY == 0)
+        #expect(receipt.originPriceCNY == 25)
+        #expect(receipt.couponDiscountCNY == 25)
+        #expect(receipt.startedAt == nil)
+        let partial = try JSONDecoder().decode(SwapReceipt.self, from: Data("{\"actual_price_cny\":0}".utf8))
+        #expect(partial.isPaid == nil)
+        #expect(partial.isFreeSwap == nil)
+        #expect(partial.couponDiscountCNY == nil)
     }
 
     @Test func activeServiceOrdersDecodeStationAndStatus() throws {
@@ -2492,6 +2581,91 @@ struct NIOPowerSwapAssistTests {
         )
     }
 
+    @Test func navigationShortcutResolvesPOIsAndFavoritesWithoutInventingCoordinates() throws {
+        let destination = SendRoutePoiInput(name: "目的地", address: "天津某路", latitude: 39.02, longitude: 117.71, resourceID: "PS-FIXTURE")
+        let entity = try #require(NavigationDestinationEntity.poi(destination))
+        let resolved = try #require(NavigationShortcutRoute.resolve(id: entity.id, presets: [], includeChargeStops: true))
+        #expect(resolved.poiList.count == 1)
+        #expect(resolved.poiList.last?.stationType == .dest)
+        #expect(resolved.poiList.last?.resourceID == "PS-FIXTURE")
+        #expect(resolved.defaultPayload.autoPlan == true)
+        #expect(resolved.defaultPayload.includeChargeStops == true)
+        #expect(NavigationShortcutRoute.resolve(id: "poi:bad", presets: [], includeChargeStops: true) == nil)
+        let invalid = SendRoutePoiInput(name: "无坐标", latitude: 0, longitude: 0)
+        #expect(NavigationDestinationEntity.poi(invalid) == nil)
+        let preset = SavedRoutePreset(name: "回家",
+                                      customOrigin: SendRoutePoiInput(name: "起点", latitude: 39.01, longitude: 117.7),
+                                      waypoints: [SendRoutePoiInput(name: "途经点", latitude: 39.03, longitude: 117.73)],
+                                      destination: destination, enableEnergyPlanning: false)
+        let favorite = NavigationDestinationEntity.favorite(preset)
+        let savedRoute = try #require(NavigationShortcutRoute.resolve(id: favorite.id, presets: [preset], includeChargeStops: true))
+        #expect(savedRoute.poiList.map(\.stationType) == [.orig, .waypoint, .dest])
+        #expect(savedRoute.defaultPayload.includeChargeStops == false)
+        #expect(savedRoute.favoriteID == preset.id)
+        #expect(NavigationShortcutRoute.resolve(id: favorite.id, presets: [], includeChargeStops: true) == nil)
+    }
+
+    @Test func navigationShortcutDirectSendAndUpstreamConfirmationUseExactRequests() async throws {
+        let destination = SendRoutePoiInput(name: "测试目的地", latitude: 39.02, longitude: 117.71)
+        let entity = try #require(NavigationDestinationEntity.poi(destination))
+        let route = try #require(NavigationShortcutRoute.resolve(id: entity.id, presets: [], includeChargeStops: true))
+        let direct = try NavigationShortcutFixture(replies: [
+            "/api/v1/vehicle/route/switch": #"{"enabled":true}"#,
+            "/api/v1/vehicle/route/send": #"{"status":"completed","result_code":"success"}"#
+        ])
+        defer { direct.cleanUp() }
+        let directResult = try await NavigationShortcutExecutor.execute(
+            route: route, client: direct.client,
+            choose: { _, _ in Issue.record("No popup should require a choice"); return nil },
+            verifyConfiguration: {}
+        )
+        #expect(directResult.contains("测试目的地"))
+        #expect(direct.paths == ["/api/v1/vehicle/route/switch", "/api/v1/vehicle/route/send"])
+
+        let popupJSON = #"{"status":"confirmation_required","result_code":"success","confirmation_token":"fixture-token","popup_message":{"content":"请选择发送方式","left_btn_text":"从起点发送","left_btn_action":3,"right_btn_text":"就近发送","right_btn_action":7}}"#
+        let popup = try NavigationShortcutFixture(replies: [
+            "/api/v1/vehicle/route/switch": #"{"enabled":true}"#,
+            "/api/v1/vehicle/route/send": popupJSON,
+            "/api/v1/vehicle/route/send/confirm": #"{"status":"completed","result_code":"success"}"#
+        ])
+        defer { popup.cleanUp() }
+        _ = try await NavigationShortcutExecutor.execute(
+            route: route, client: popup.client,
+            choose: { message, choices in
+                #expect(message.content == "请选择发送方式")
+                #expect(choices.map(\.action) == [3, 7])
+                return 7
+            }, verifyConfiguration: {}
+        )
+        #expect(popup.paths == ["/api/v1/vehicle/route/switch", "/api/v1/vehicle/route/send", "/api/v1/vehicle/route/send/confirm"])
+        let canceled = try NavigationShortcutFixture(replies: [
+            "/api/v1/vehicle/route/switch": #"{"enabled":true}"#,
+            "/api/v1/vehicle/route/send": popupJSON
+        ])
+        defer { canceled.cleanUp() }
+        do {
+            _ = try await NavigationShortcutExecutor.execute(
+                route: route, client: canceled.client, choose: { _, _ in nil }, verifyConfiguration: {}
+            )
+            Issue.record("Canceled confirmation must not send")
+        } catch {
+            #expect(error is NavigationShortcutError)
+        }
+        #expect(canceled.paths == ["/api/v1/vehicle/route/switch", "/api/v1/vehicle/route/send"])
+
+        let disabled = try NavigationShortcutFixture(replies: ["/api/v1/vehicle/route/switch": #"{"enabled":false}"#])
+        defer { disabled.cleanUp() }
+        do {
+            _ = try await NavigationShortcutExecutor.execute(
+                route: route, client: disabled.client, choose: { _, _ in nil }, verifyConfiguration: {}
+            )
+            Issue.record("Disabled switch must block route send")
+        } catch {
+            #expect(error is NavigationShortcutError)
+        }
+        #expect(disabled.paths == ["/api/v1/vehicle/route/switch"])
+    }
+
     @Test func sendRouteToVehicleRequestsValidationAndResponseDecoding() throws {
         let config = try BackendConfiguration(
             baseURLString: "https://backend.example.com",
@@ -2688,6 +2862,63 @@ struct NIOPowerSwapAssistTests {
         #expect(outcome.plannedRoute?.chargeStationNames == ["京沪高速廊坊换电站"])
     }
 
+    @Test func routeSheetProjectionIgnoresUnrelatedVehicleRefreshes() {
+        let revision = UUID()
+        let endpoint = "https://fixture.invalid"
+        func dashboard(vehicleID: String = "fixture", soc: Double, location: VehicleCoordinate?, update: Double) -> VehicleDashboard {
+            VehicleDashboard(vehicleID: vehicleID, isConnected: true, stateCode: 2, mileage: 100, isSwapping: false,
+                             stateOfCharge: soc, remainingRange: 300, remainingActualRange: 280,
+                             chargeStateCode: 0, chargingCurrent: nil, chargingPower: nil, chargingVoltage: nil,
+                             chargeLimitPercent: nil, batterySampledAt: Date(timeIntervalSince1970: update),
+                             lockStatusCode: 1, location: location, locationSampledAt: Date(timeIntervalSince1970: update),
+                             insideTemperature: 19, outsideTemperature: 5, updatedAt: Date(timeIntervalSince1970: update))
+        }
+        let first = dashboard(soc: 80, location: .init(latitude: 31, longitude: 121), update: 100)
+        let unrelated = dashboard(soc: 79, location: .init(latitude: 31.001, longitude: 121), update: 200)
+        let unavailable = dashboard(soc: 79, location: nil, update: 300)
+        func context(_ value: VehicleDashboard, configured: Bool = true, configuration: UUID = revision) -> RouteSheetVehicleContext {
+            RouteSheetVehicleContext(isConfigured: configured, dashboard: value, profile: nil,
+                                     baseURLString: endpoint, configurationRevision: configuration)
+        }
+        #expect(context(first) == context(unrelated))
+        #expect(context(first) != context(unavailable))
+        #expect(context(first) != context(first, configured: false))
+        #expect(context(first).scope != context(first, configuration: UUID()).scope)
+        #expect(context(first).scope != context(dashboard(vehicleID: "other", soc: 80, location: first.location, update: 100)).scope)
+        #expect(context(first).scope == context(unrelated).scope)
+    }
+
+    @Test func routePickerDebounceAndExplicitSearchShareKeywordRequests() throws {
+        #expect(RouteLocationSearchQuery.stationKey("  天津  ", configured: true) == "天津")
+        #expect(RouteLocationSearchQuery.stationKey("津", configured: true) == nil)
+        #expect(RouteLocationSearchQuery.stationKey("津", configured: true, minimumLength: 1) == "津")
+        #expect(RouteLocationSearchQuery.stationKey("天津", configured: false) == nil)
+        #expect(RouteLocationSearchQuery.isCurrent("天津", current: " 天津 "))
+        #expect(!RouteLocationSearchQuery.isCurrent("天津", current: "北京"))
+
+        var gate = RouteStationSearchGate()
+        guard case .start(let first) = gate.begin("天津") else {
+            Issue.record("first keyword must start a request"); return
+        }
+        #expect(gate.begin("天津") == .reuse)
+        guard case .start(let second) = gate.begin("北京") else {
+            Issue.record("changed keyword must start a request"); return
+        }
+        #expect(!gate.isCurrent(first))
+        #expect(gate.isCurrent(second))
+        gate.allowRetry(for: first)
+        #expect(gate.begin("北京") == .reuse)
+        gate.allowRetry(for: second)
+        guard case .start(let retry) = gate.begin("北京") else {
+            Issue.record("failed keyword must allow explicit retry"); return
+        }
+        #expect(gate.isCurrent(retry))
+        #expect(gate.begin(nil) == .clear)
+        #expect(!gate.isCurrent(retry))
+        gate.cancel()
+        #expect(gate.key == nil)
+    }
+
     @Test func routeDraftManagesWaypointsOriginAndOrderingWithoutOverwritingDestination() {
         let origin = SendRoutePoiInput(name: "家", latitude: 39.01, longitude: 117.70)
         let wp1 = SendRoutePoiInput(name: "廊坊服务区", latitude: 39.50, longitude: 116.80)
@@ -2779,6 +3010,170 @@ struct NIOPowerSwapAssistTests {
         #expect(afterDelete.map(\.name) == ["周末回家"])
     }
 
+    @Test func telemetrySwitchLabelsUseOnlyConfirmedBinaryValues() {
+        #expect(VehicleLiveDetails.Group.switchLabel(0) == "关闭")
+        #expect(VehicleLiveDetails.Group.switchLabel(1) == "开启")
+        #expect(VehicleLiveDetails.Group.switchLabel(2) == "未知 (2)")
+        #expect(VehicleLiveDetails.Group.switchLabel(-1) == "未知 (-1)")
+        #expect(VehicleLiveDetails.Group.switchLabel(0.5) == "未知 (0.5)")
+        #expect(VehicleLiveDetails.Group.switchLabel(nil) == "—")
+        // These values are NOT binary heating/parking switches.
+        #expect(VehicleLiveDetails.Group.doorLabel(0) == "打开")
+        #expect(VehicleLiveDetails.Group.doorLabel(1) == "关闭")
+        #expect(VehicleLiveDetails.Group.windowLabel(1) == "关闭")
+        #expect(VehicleLiveDetails.Group.windowLabel(30) == "打开 (30%)")
+    }
+
+    @Test func telemetryThirdRowDoesNotInferSeatsFromZeroPlaceholders() {
+        let zero = VehicleLiveDetails.Group(numbers: ["seat_heat_thrd_le_sts": 0, "seat_heat_thrd_ri_sts": 0], flags: [:], sampledAt: nil)
+        let active = VehicleLiveDetails.Group(numbers: ["seat_heat_thrd_le_sts": 1], flags: [:], sampledAt: nil)
+        let absent = VehicleLiveDetails.Group(numbers: [:], flags: [:], sampledAt: nil)
+        let unknown = VehicleLiveDetails.Group(numbers: ["seat_heat_thrd_le_sts": 2], flags: [:], sampledAt: nil)
+        #expect(!unknown.showsThirdRowSeats(modelType: nil))
+        #expect(!zero.showsThirdRowSeats(modelType: nil))
+        #expect(!zero.showsThirdRowSeats(modelType: "ET5T"))
+        #expect(!absent.showsThirdRowSeats(modelType: nil))
+        #expect(!active.showsThirdRowSeats(modelType: "ET5 Touring"))
+        #expect(active.showsThirdRowSeats(modelType: "ES8"))
+    }
+
+    @Test func telemetryFreshnessSchedulesOnlySemanticBoundaries() {
+        let sample = Date(timeIntervalSince1970: 1_790_000_000)
+        let group = VehicleLiveDetails.Group(numbers: [:], flags: [:], sampledAt: sample)
+        let now = sample.addingTimeInterval(100)
+        let fresh = group.freshnessUpdateDates(from: now)
+        #expect(fresh == [now, sample.addingTimeInterval(300.001)])
+        #expect(group.freshness(at: fresh[1]).hasPrefix("上次上报"))
+        let stale = sample.addingTimeInterval(400)
+        #expect(group.freshnessUpdateDates(from: stale) == [stale])
+        let future = sample.addingTimeInterval(-120)
+        #expect(group.freshnessUpdateDates(from: future) == [
+            future, sample.addingTimeInterval(-60), sample.addingTimeInterval(300.001)
+        ])
+        #expect(group.freshness(at: future) == "采样时间异常")
+        #expect(group.freshness(at: sample.addingTimeInterval(-60)).hasPrefix("采样 "))
+        let missing = VehicleLiveDetails.Group(numbers: [:], flags: [:], sampledAt: nil)
+        #expect(missing.freshnessUpdateDates(from: now) == [now])
+        #expect(missing.freshness(at: now) == "采样时间未知")
+    }
+
+    @Test @MainActor func telemetryCardRenderIdentityDependsOnlyOnItsOwnInputs() throws {
+        let normal = """
+        {"result_code":"success","data":{"vehicle_id":"fixture","tyre_status":{"front_left_wheel_press_bar":2.6,"sample_time":1790000200}}}
+        """
+        let changed = normal.replacingOccurrences(of: "2.6", with: "2.7")
+        let resampled = normal.replacingOccurrences(of: "1790000200", with: "1790000210")
+        func parse(_ text: String) throws -> VehicleLiveDetails {
+            let status = try JSONDecoder().decode(NIOVehicleStatusResponse.self, from: Data(text.utf8))
+            return try #require(status.data.liveDetails)
+        }
+        let details = try parse(normal)
+        let changedDetails = try parse(changed)
+        let resampledDetails = try parse(resampled)
+        let disclosure = VehicleTelemetryDisclosureState()
+        let first = VehicleLiveDetailsCard(details: details, connected: true, modelType: "ET5T", vehicleID: "fixture", disclosure: disclosure)
+        #expect(first == VehicleLiveDetailsCard(details: details, connected: true, modelType: "ET5T", vehicleID: "fixture", disclosure: disclosure))
+        #expect(first != VehicleLiveDetailsCard(details: changedDetails, connected: true, modelType: "ET5T", vehicleID: "fixture", disclosure: disclosure))
+        #expect(first != VehicleLiveDetailsCard(details: resampledDetails, connected: true, modelType: "ET5T", vehicleID: "fixture", disclosure: disclosure))
+        #expect(first != VehicleLiveDetailsCard(details: details, connected: false, modelType: "ET5T", vehicleID: "fixture", disclosure: disclosure))
+        #expect(first != VehicleLiveDetailsCard(details: details, connected: true, modelType: "ES8", vehicleID: "fixture", disclosure: disclosure))
+        #expect(!disclosure.isExpanded(for: "fixture"))
+        disclosure.toggle(for: "fixture")
+        #expect(disclosure.isExpanded(for: "fixture"))
+        #expect(!disclosure.isExpanded(for: "another"))
+        disclosure.toggle(for: "fixture")
+        #expect(!disclosure.isExpanded(for: "fixture"))
+    }
+
+    @Test @MainActor func mapRenderIdentityChangesWhenVisibleMapContentChanges() {
+        let coordinate = VehicleCoordinate(latitude: 31, longitude: 121)
+        let point = VehicleSnapshot(vehicleID: "fixture", sampledAt: Date(timeIntervalSince1970: 100),
+                                    latitude: 31, longitude: 121)
+        let segment = VehiclePathSegment(points: [point], distanceKilometers: 0,
+                                         startTime: point.sampledAt, endTime: point.sampledAt)
+        let base = VehiclePathMap(segments: [segment], visibleSegmentIDs: [segment.id],
+                                  currentCoordinate: coordinate, key: "day")
+        #expect(base == VehiclePathMap(segments: [segment], visibleSegmentIDs: [segment.id],
+                                       currentCoordinate: coordinate, key: "day"))
+        #expect(base != VehiclePathMap(segments: [segment], visibleSegmentIDs: [],
+                                       currentCoordinate: coordinate, key: "day"))
+        #expect(base != VehiclePathMap(segments: [segment], visibleSegmentIDs: [segment.id],
+                                       currentCoordinate: VehicleCoordinate(latitude: 32, longitude: 121), key: "day"))
+        #expect(base != VehiclePathMap(segments: [segment], visibleSegmentIDs: [segment.id],
+                                       samplePoint: point, currentCoordinate: coordinate, key: "day"))
+        #expect(base != VehiclePathMap(segments: [segment], visibleSegmentIDs: [segment.id],
+                                       currentCoordinate: coordinate, key: "other-day"))
+    }
+
+    @Test @MainActor func dashboardAppliesTelemetryOnlyChangesWithoutChangingLegacyState() async throws {
+        let fixture = try VehicleIdentityFixture(vehicleID: "vehicle-a", displayName: "合成车", imageReply: .httpFailure)
+        defer { fixture.cleanUp() }
+        let model = fixture.model()
+        fixture.scenario.setTelemetry(pressure: 2.5, sampleTime: 1790000200)
+        await model.refreshLiveData()
+        let initial = try #require(model.dashboard)
+        #expect(initial.liveDetails?.groups["tyre_status"]?.tyrePressure("front_left") == 2.5)
+
+        fixture.scenario.setTelemetry(pressure: 2.6, sampleTime: 1790000210)
+        await model.refreshLiveData()
+        let changed = try #require(model.dashboard)
+        #expect(changed.liveDetails?.groups["tyre_status"]?.tyrePressure("front_left") == 2.6)
+        #expect(initial.hasSameLegacyDisplayedState(as: changed))
+        #expect(!initial.hasSameDisplayedState(as: changed))
+
+        fixture.scenario.setTelemetry(pressure: 2.6, sampleTime: 1790000220)
+        await model.refreshLiveData()
+        let resampled = try #require(model.dashboard)
+        #expect(resampled.liveDetails?.groups["tyre_status"]?.sampledAt == Date(timeIntervalSince1970: 1790000220))
+        #expect(changed.hasSameLegacyDisplayedState(as: resampled))
+        #expect(!changed.hasSameDisplayedState(as: resampled))
+    }
+
+    @Test func liveTelemetryMergesFreshestWholeGroupsAndPreservesMissingValues() throws {
+        let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
+        let client = BackendClient(configuration: config)
+        let normal = """
+        {"result_code":"success","data":{"vehicle_id":"fixture","hvac_status":{"temperature":15,"air_conditioner_on":false,"sample_time":1790000100},
+         "tyre_status":{"front_left_wheel_press_bar":"2.6","front_right_wheel_press_bar":-1,"rear_left_wheel_temp":-2147483648,"rear_right_wheel_press_bar":2.7,"sample_time":1790000200000},
+         "door_status":{"door_ajar_front_left_status":0,"door_ajar_front_right_status":1,"door_ajar_rear_right_status":9},
+         "window_status":{"win_front_left_posn":30,"win_rear_left_posn":255},"heating_status":"malformed"}}
+        """
+        let widget = """
+        {"result_code":"success","data":{"status":{"vehicle_id":"fixture",
+         "tyre_status":{"front_left_wheel_press_bar":2.9,"front_right_wheel_press_bar":2.8,"sample_time":1790000100000},
+         "hvac_status":{"air_conditioner_on":true,"sample_time":1790000300000},"offcar_mode_status":{"defender_mode":2,"event_time":1790000010},
+         "heating_status":{"steer_wheel_heat_sts":0,"seat_heat_frnt_le_sts":"invalid","account_id":"not allowed"}}}}
+        """
+        let status = try JSONDecoder().decode(NIOVehicleStatusResponse.self, from: Data(normal.utf8))
+        let fallback = try JSONDecoder().decode(NIOWidgetInfoResponse.self, from: Data(widget.utf8))
+        let dashboard = try client.makeDashboard(status: status, widget: fallback)
+        let details = try #require(dashboard.liveDetails)
+        let tyre = try #require(details.groups["tyre_status"])
+        #expect(tyre.tyrePressure("front_left") == 2.6)
+        #expect(tyre.tyrePressure("front_right") == nil)
+        #expect(tyre.tyreTemperature("rear_left") == nil)
+        #expect(tyre.sampledAt == Date(timeIntervalSince1970: 1790000200))
+        #expect(tyre.freshness(at: Date(timeIntervalSince1970: 1790000700)).hasPrefix("上次上报"))
+        #expect(details.groups["hvac_status"]?.flags["air_conditioner_on"] == true)
+        #expect(details.groups["heating_status"]?.code("steer_wheel_heat_sts") == 0)
+        #expect(details.groups["heating_status"]?.code("seat_heat_frnt_le_sts") == nil)
+        #expect(details.groups["heating_status"]?.numbers["account_id"] == nil)
+        #expect(details.groups["offcar_mode_status"]?.code("defender_mode") == 2)
+        #expect(VehicleLiveDetails.Group.doorLabel(details.groups["door_status"]?.code("door_ajar_front_left_status")) == "打开")
+        #expect(VehicleLiveDetails.Group.doorLabel(details.groups["door_status"]?.code("door_ajar_front_right_status")) == "关闭")
+        #expect(VehicleLiveDetails.Group.doorLabel(details.groups["door_status"]?.code("door_ajar_rear_right_status")) == "未知 (9)")
+        #expect(VehicleLiveDetails.Group.doorLabel(details.groups["door_status"]?.code("door_ajar_rear_left_status")) == "—")
+        #expect(VehicleLiveDetails.Group.windowLabel(details.groups["window_status"]?.code("win_front_left_posn")) == "打开 (30%)")
+        #expect(VehicleLiveDetails.Group.windowLabel(details.groups["window_status"]?.code("win_rear_left_posn")) == "未知 (255)")
+        let encoded = try JSONEncoder().encode(dashboard)
+        let cached = try JSONDecoder().decode(VehicleDashboard.self, from: encoded)
+        #expect(cached.liveDetails == details)
+        var old = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        old.removeValue(forKey: "liveDetails")
+        let oldCached = try JSONDecoder().decode(VehicleDashboard.self, from: JSONSerialization.data(withJSONObject: old))
+        #expect(oldCached.liveDetails == nil)
+    }
+
     @Test func otaWidgetDecodesRealDownloadShapeWithoutChangingDrivingState() throws {
         let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
         let client = BackendClient(configuration: config)
@@ -2829,6 +3224,263 @@ struct NIOPowerSwapAssistTests {
         """)
         #expect(finishedDownload.data.status.otaStatus?.statusTitle == "下载完成 · 等待后续状态")
         #expect(VehicleAutoRefreshPolicy.liveInterval(hasActiveOrders: false, isCharging: false, isSwapping: false, isWatchingOTA: true) == 15)
+    }
+
+    @Test func otaWidgetDecodesObservedInstallPreparationWithoutInventingProgress() throws {
+        let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
+        let client = BackendClient(configuration: config)
+        let normal = """
+        {"result_code":"success","data":{"vehicle_id":"fixture","exterior_status":{"vehicle_state":1},"special_status":{"fota_status":0,"upgrade_preparing":1}}}
+        """
+        let status = try JSONDecoder().decode(NIOVehicleStatusResponse.self, from: Data(normal.utf8))
+        let widgetJSON = """
+        {"result_code":"success","data":{"status":{"vehicle_id":"fixture","fota_status":{
+          "current_version":"example*4.0.0","last_version":"example*3.5.5",
+          "fota_status":3,"total_flash_duration":3294,"sample_time":1798438238000
+        }}}}
+        """
+        let widget = try JSONDecoder().decode(NIOWidgetInfoResponse.self, from: Data(widgetJSON.utf8))
+        let dashboard = try client.makeDashboard(status: status, widget: widget)
+        let ota = try #require(dashboard.otaStatus)
+        #expect(ota.code == 3)
+        #expect(ota.isObservedInstallationPhase)
+        #expect(ota.statusTitle == "安装准备中")
+        #expect(ota.totalFlashDurationSeconds == 3294)
+        #expect(ota.estimatedInstallationDurationLabel == "54 分 54 秒")
+        #expect(ota.downloadPercent == nil)
+        #expect(ota.installPercent == nil)
+        #expect(ota.upgradePercent == nil)
+        #expect(ota.sampledAt == Date(timeIntervalSince1970: 1798438238))
+        #expect(!ota.isStale(at: Date(timeIntervalSince1970: 1798438338)))
+        #expect(ota.isStale(at: Date(timeIntervalSince1970: 1798438638)))
+        let cached = try JSONDecoder().decode(VehicleDashboard.self, from: JSONEncoder().encode(dashboard))
+        #expect(cached.otaStatus == ota)
+    }
+
+    @Test func otaEntryMovesActiveAndStaleProgressIntoVehicleStatusWithoutMaskingOtherStates() throws {
+        let sample = Date(timeIntervalSince1970: 1798450340)
+        func ota(_ payload: String) throws -> VehicleOTAStatus {
+            try JSONDecoder().decode(VehicleOTAStatus.self, from: Data(payload.utf8))
+        }
+        let downloading = try ota(#"{"fota_status":7,"download_percent":54,"sample_time":1798450340}"#)
+        let preparing = try ota(#"{"fota_status":3,"total_flash_duration":3294,"sample_time":1798450340}"#)
+        let installing = try ota(#"{"fota_status":4,"flash_progress":90,"total_flash_duration":3294,"sample_time":1798450340}"#)
+        let idle = try ota(#"{"fota_status":0,"current_version":"example*4.0.0","sample_time":1798450340}"#)
+        func dashboard(state: Int = 2, rawFota: Int = 0, swapping: Bool = false,
+                       repairing: Bool = false, svt: Bool = false, cached: VehicleOTAStatus? = nil,
+                       stateSample: Date? = nil) -> VehicleDashboard {
+            VehicleDashboard(vehicleID: "fixture", isConnected: true, stateCode: state, stateSampledAt: stateSample,
+                             mileage: nil, isSwapping: swapping, isRepairing: repairing, fotaStatusCode: rawFota,
+                             otaStatus: cached, isSVTActive: svt, rawSpecialStatusFields: ["swapping": swapping ? "1" : "0"],
+                             stateOfCharge: 80, remainingRange: nil, remainingActualRange: nil, chargeStateCode: 0,
+                             chargingCurrent: nil, chargingPower: nil, chargingVoltage: nil, chargeLimitPercent: nil,
+                             batterySampledAt: nil, lockStatusCode: 1, location: nil, locationSampledAt: nil,
+                             insideTemperature: nil, outsideTemperature: nil, updatedAt: sample)
+        }
+        func entry(_ dashboard: VehicleDashboard?, _ status: VehicleOTAStatus?, at now: Date = sample,
+                   unavailable: Bool = false, observationID: String = "fixture") -> VehicleOTAEntryPresentation? {
+            let observation = status.map { VehicleOTAObservation(vehicleID: observationID, status: $0) }
+            return VehicleOTAEntryPresentation.make(dashboard: dashboard, observation: observation,
+                                                    unavailable: unavailable, now: now)
+        }
+        #expect(entry(dashboard(), idle) == nil)
+        #expect(entry(dashboard(), nil) == nil)
+        #expect(entry(dashboard(rawFota: 1), nil) == nil) // legacy FOTA dialog remains available
+        #expect(entry(dashboard(), downloading)?.placement == .secondary)
+        #expect(entry(dashboard(), downloading)?.progressPercent == 54)
+        #expect(entry(dashboard(), preparing)?.placement == .primary)
+        #expect(entry(dashboard(), preparing)?.title == "安装准备中")
+        #expect(entry(dashboard(state: 4), installing)?.placement == .primary)
+        #expect(entry(dashboard(state: 4), installing)?.title == "系统升级中")
+        #expect(entry(dashboard(state: 4), installing)?.progressPercent == 9)
+        #expect(entry(dashboard(state: 4), installing)?.progressLabel == "9%")
+        #expect(entry(dashboard(state: 4, swapping: true), installing)?.placement == .secondary)
+        #expect(entry(dashboard(state: 4, repairing: true), installing)?.placement == .secondary)
+        #expect(entry(dashboard(state: 4, svt: true), installing)?.placement == .secondary)
+        let later = sample.addingTimeInterval(301)
+        let stale = try #require(entry(dashboard(state: 4), installing, at: later))
+        #expect(stale.placement == .secondary)
+        #expect(stale.stale)
+        #expect(stale.title == "上次升级进度")
+        #expect(stale.progressLabel == "9%")
+        let corroborated = try #require(entry(dashboard(state: 4, stateSample: later), installing, at: later))
+        #expect(corroborated.placement == .primary)
+        #expect(corroborated.stale)
+        #expect(corroborated.progressLabel == "上次 9%")
+        #expect(entry(dashboard(state: 4), installing, unavailable: true)?.placement == .secondary)
+        #expect(entry(dashboard(), downloading, observationID: "other") == nil)
+        #expect(entry(dashboard(cached: installing), nil)?.stale == true)
+        #expect(entry(nil, downloading)?.placement == .fallback)
+        #expect(entry(nil, idle)?.placement == .fallback)
+    }
+
+    @Test func otaExteriorStateFourIsNotSwapUnlessIndependentFlagConfirmsIt() throws {
+        let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
+        let client = BackendClient(configuration: config)
+        let sample = Date(timeIntervalSince1970: 1798450340.765)
+        func dashboard(swapping: Int, otaCode: Int, duration: Int = 3294, progress: String = "0") throws -> VehicleDashboard {
+            let status = try JSONDecoder().decode(NIOVehicleStatusResponse.self, from: Data("""
+            {"result_code":"success","data":{"vehicle_id":"fixture","special_status":{"swapping":\(swapping),"repaired":0,"upgrade_preparing":0,"fota_status":0}}}
+            """.utf8))
+            let widget = try JSONDecoder().decode(NIOWidgetInfoResponse.self, from: Data("""
+            {"result_code":"success","data":{"status":{"vehicle_id":"fixture","exterior_status":{"vehicle_state":4},"special_status":{"swapping":\(swapping),"repaired":0,"upgrade_preparing":0,"fota_status":0},"fota_status":{"fota_status":\(otaCode),"flash_progress":\(progress),"total_flash_duration":\(duration),"sample_time":1798450340765}}}}
+            """.utf8))
+            return try client.makeDashboard(status: status, widget: widget)
+        }
+        let installing = try dashboard(swapping: 0, otaCode: 4)
+        let ota = try #require(installing.otaStatus)
+        let observation = VehicleOTAObservation(vehicleID: installing.vehicleID, status: ota)
+        #expect(installing.stateCode == 4)
+        #expect(!installing.isSwapping)
+        #expect(!installing.isFotaActive) // General status flag remains raw.
+        #expect(installing.confirmedOTAInstallation(at: sample, observation: observation, observationUnavailable: false) == ota)
+        #expect(installing.vehicleStateLabel(at: sample, otaObservation: observation, otaUnavailable: false) == "系统升级中")
+        #expect(installing.vehicleStateLabel(at: sample.addingTimeInterval(301), otaObservation: observation, otaUnavailable: false) == "车辆状态待确认 (4)")
+        #expect(installing.vehicleStateLabel(at: sample, otaObservation: nil, otaUnavailable: false) == "车辆状态待确认 (4)")
+        #expect(installing.vehicleStateLabel(at: sample, otaObservation: observation, otaUnavailable: true) == "车辆状态待确认 (4)")
+        let differentVehicle = VehicleOTAObservation(vehicleID: "other", status: ota)
+        #expect(installing.vehicleStateLabel(at: sample, otaObservation: differentVehicle, otaUnavailable: false) == "车辆状态待确认 (4)")
+        let swapping = try dashboard(swapping: 1, otaCode: 4)
+        #expect(swapping.isSwapping)
+        #expect(swapping.vehicleStateLabel(at: sample, otaObservation: observation, otaUnavailable: false) == "正在换电")
+        let normalSwap = try dashboard(swapping: 1, otaCode: 0, duration: 0, progress: "null")
+        #expect(normalSwap.vehicleStateLabel(at: sample, otaObservation: nil, otaUnavailable: false) == "正在换电")
+        let preparing = try dashboard(swapping: 0, otaCode: 3, progress: "null")
+        let preparingObservation = VehicleOTAObservation(vehicleID: preparing.vehicleID, status: try #require(preparing.otaStatus))
+        #expect(preparing.vehicleStateLabel(at: sample, otaObservation: preparingObservation, otaUnavailable: false) == "安装准备中")
+
+        let widgetOTA = try JSONDecoder().decode(WidgetOTAInstallation.self, from: Data(#"{"fota_status":4,"flash_progress":0,"total_flash_duration":3294,"sample_time":1798450340765}"#.utf8))
+        #expect(widgetOTA.isConfirmed(at: sample))
+        #expect(!widgetOTA.isConfirmed(at: sample.addingTimeInterval(301)))
+        func widget(swapping: Bool, ota: Bool) -> WidgetVehicleSnapshot {
+            WidgetVehicleSnapshot(isConnected: true, stateCode: 4, isSwapping: swapping, isFotaActive: ota,
+                                  stateOfCharge: nil, remainingRange: nil, remainingActualRange: nil,
+                                  chargeStateCode: nil, outsideTemperature: nil, updatedAt: sample,
+                                  station: nil, hasStationSelection: false)
+        }
+        #expect(widget(swapping: false, ota: true).statusText == "系统升级中")
+        #expect(widget(swapping: false, ota: false).statusText == "车辆状态待确认 (4)")
+        #expect(widget(swapping: true, ota: false).statusText == "正在换电")
+    }
+
+    @Test func freshExteriorStateCorroboratesOlderInstallationProgressWithoutRefreshingIt() throws {
+        let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
+        let client = BackendClient(configuration: config)
+        let now = Date(timeIntervalSince1970: 1798451090.765)
+        func makeDashboard(
+            exterior: Int = 4, exteriorSample: Int64 = 1798451090765,
+            swapping: String = "0", otaCode: Int = 4,
+            sample: Int64 = 1798450651000
+        ) throws -> VehicleDashboard {
+            let status = try JSONDecoder().decode(NIOVehicleStatusResponse.self, from: Data("""
+            {"result_code":"success","data":{"vehicle_id":"fixture","exterior_status":{"vehicle_state":2,"sample_time":1798450000000},"special_status":{"swapping":\(swapping),"fota_status":0}}}
+            """.utf8))
+            let widget = try JSONDecoder().decode(NIOWidgetInfoResponse.self, from: Data("""
+            {"result_code":"success","data":{"status":{"vehicle_id":"fixture","exterior_status":{"vehicle_state":\(exterior),"sample_time":\(exteriorSample)},"special_status":{"swapping":\(swapping),"fota_status":0},"fota_status":{"fota_status":\(otaCode),"flash_progress":90,"total_flash_duration":3294,"sample_time":\(sample)}}}}
+            """.utf8))
+            return try client.makeDashboard(status: status, widget: widget)
+        }
+        let current = try makeDashboard()
+        let ota = try #require(current.otaStatus)
+        let observation = VehicleOTAObservation(vehicleID: current.vehicleID, status: ota)
+        #expect(current.stateCode == 4)
+        #expect(current.stateSampledAt == now)
+        #expect(ota.displayedInstallationPercent == 9)
+        #expect(ota.isStale(at: now))
+        #expect(current.vehicleStateLabel(at: now, otaObservation: observation, otaUnavailable: false) == "系统升级中")
+        #expect(current.vehicleStateLabel(at: now.addingTimeInterval(301), otaObservation: observation, otaUnavailable: false) == "车辆状态待确认 (4)")
+        #expect(current.vehicleStateLabel(at: now, otaObservation: observation, otaUnavailable: true) == "车辆状态待确认 (4)")
+        let otherCar = VehicleOTAObservation(vehicleID: "another", status: ota)
+        #expect(current.vehicleStateLabel(at: now, otaObservation: otherCar, otaUnavailable: false) == "车辆状态待确认 (4)")
+        let explicitSwap = try makeDashboard(swapping: "1")
+        #expect(explicitSwap.vehicleStateLabel(at: now, otaObservation: observation, otaUnavailable: false) == "正在换电")
+        let unknownSwap = try makeDashboard(swapping: "null")
+        #expect(unknownSwap.vehicleStateLabel(at: now, otaObservation: observation, otaUnavailable: false) == "车辆状态待确认 (4)")
+        let parked = try makeDashboard(exterior: 2)
+        #expect(parked.vehicleStateLabel(at: now, otaObservation: observation, otaUnavailable: false) == "已驻车")
+        let ended = try makeDashboard(otaCode: 0, sample: 1798451090765)
+        #expect(ended.vehicleStateLabel(at: now, otaObservation: observation, otaUnavailable: false) == "车辆状态待确认 (4)")
+        let ancient = try makeDashboard(sample: 1798400000000)
+        let ancientObservation = VehicleOTAObservation(vehicleID: ancient.vehicleID, status: try #require(ancient.otaStatus))
+        #expect(ancient.vehicleStateLabel(at: now, otaObservation: ancientObservation, otaUnavailable: false) == "车辆状态待确认 (4)")
+        let newExterior = try makeDashboard(exteriorSample: 1798451090766)
+        #expect(!current.hasSameDisplayedState(as: newExterior))
+        #expect(current.hasSameLegacyDisplayedState(as: newExterior))
+
+        let widgetOTA = try JSONDecoder().decode(WidgetOTAInstallation.self, from: Data(#"{"fota_status":4,"flash_progress":90,"total_flash_duration":3294,"sample_time":1798450651000}"#.utf8))
+        #expect(!widgetOTA.isConfirmed(at: now))
+        #expect(widgetOTA.isConfirmed(at: now, exteriorCode: 4, exteriorSampledAt: now, swapping: 0))
+        #expect(!widgetOTA.isConfirmed(at: now, exteriorCode: 4, exteriorSampledAt: now, swapping: 1))
+        #expect(!widgetOTA.isConfirmed(at: now, exteriorCode: 4, exteriorSampledAt: now, swapping: nil))
+        #expect(!widgetOTA.isConfirmed(at: now, exteriorCode: 2, exteriorSampledAt: now, swapping: 0))
+        #expect(!widgetOTA.isConfirmed(at: now.addingTimeInterval(301), exteriorCode: 4, exteriorSampledAt: now, swapping: 0))
+    }
+
+    @Test func otaFlashDurationAndInstallPercentValidateIndependently() throws {
+        func decode(_ json: String) throws -> VehicleOTAStatus {
+            try JSONDecoder().decode(VehicleOTAStatus.self, from: Data(json.utf8))
+        }
+        let withProgress = try decode(#"{"fota_status":"3","total_flash_duration":"3294","install_percent":"0","sample_time":"1798438238"}"#)
+        #expect(withProgress.totalFlashDurationSeconds == 3294)
+        #expect(withProgress.installPercent == 0)
+        #expect(withProgress.statusTitle == "安装进度")
+        #expect(withProgress.sampledAt == Date(timeIntervalSince1970: 1798438238))
+        #expect(try decode(#"{"fota_status":3,"total_flash_duration":3600}"#).estimatedInstallationDurationLabel == "1 小时 0 分 0 秒")
+        for duration in ["0", "-1", "null", "true", "\"invalid\"", "12.5", "9223372036854775808"] {
+            let invalid = try decode("{\"fota_status\":3,\"total_flash_duration\":\(duration)}")
+            #expect(invalid.totalFlashDurationSeconds == nil)
+            #expect(invalid.statusTitle == "系统升级状态")
+            #expect(!invalid.isObservedInstallationPhase)
+        }
+        let flashing = try decode(#"{"fota_status":4,"flash_progress":0,"total_flash_duration":3294,"install_percent":2,"download_percent":98}"#)
+        #expect(flashing.statusTitle == "正在安装升级")
+        #expect(flashing.displayedInstallationPercent == 0)
+        #expect(flashing.estimatedInstallationDurationLabel == "54 分 54 秒")
+        let observed = try decode(#"{"fota_status":4,"flash_progress":90,"total_flash_duration":3294}"#)
+        #expect(observed.flashProgress == 90)
+        #expect(observed.displayedInstallationPercent == 9)
+        #expect(observed.statusTitle == "正在安装升级")
+        let observedRoundTrip = try JSONDecoder().decode(VehicleOTAStatus.self, from: JSONEncoder().encode(observed))
+        #expect(observedRoundTrip == observed)
+        #expect(observedRoundTrip.flashProgress == 90)
+        #expect(observedRoundTrip.displayedInstallationPercent == 9)
+        let laterFlashing = try decode(#"{"fota_status":4,"flash_progress":"280","total_flash_duration":"3294"}"#)
+        #expect(laterFlashing.displayedInstallationPercent == 28)
+        #expect(laterFlashing.statusTitle == "正在安装升级")
+        #expect(laterFlashing != flashing)
+        let noProgress = try decode(#"{"fota_status":4,"total_flash_duration":3294}"#)
+        #expect(noProgress.statusTitle == "正在安装升级")
+        #expect(noProgress.displayedInstallationPercent == nil)
+        let invalidProgress = try decode(#"{"fota_status":4,"flash_progress":-1,"total_flash_duration":3294}"#)
+        #expect(invalidProgress.displayedInstallationPercent == nil)
+        let excessiveProgress = try decode(#"{"fota_status":4,"flash_progress":1001,"total_flash_duration":3294}"#)
+        #expect(excessiveProgress.displayedInstallationPercent == nil)
+        let hundred = try decode(#"{"fota_status":4,"flash_progress":1000,"total_flash_duration":3294}"#)
+        #expect(hundred.displayedInstallationPercent == 100)
+        #expect(hundred.statusTitle == "安装进度已达100%")
+        let almostComplete = try decode(#"{"fota_status":4,"flash_progress":999.9}"#)
+        #expect(almostComplete.statusTitle == "正在安装升级")
+        #expect(VehicleOTAStatus.progressLabelPercent(try #require(almostComplete.displayedInstallationPercent)) == 99.9)
+        let legacy = try decode(#"{"fota_status":4,"install_percent":90,"download_percent":98}"#)
+        #expect(legacy.displayedInstallationPercent == 90)
+        #expect(legacy.downloadPercent == 98)
+        let invalidLegacy = try decode(#"{"fota_status":4,"install_percent":101,"download_percent":101}"#)
+        #expect(invalidLegacy.displayedInstallationPercent == nil)
+        #expect(invalidLegacy.downloadPercent == nil)
+        let widgetOTA = try JSONDecoder().decode(WidgetOTAInstallation.self, from: Data(#"{"fota_status":4,"flash_progress":280,"total_flash_duration":3294}"#.utf8))
+        #expect(widgetOTA.progress == 28)
+        let unclassifiedFlash = try decode(#"{"fota_status":99,"flash_progress":20}"#)
+        #expect(unclassifiedFlash.displayedInstallationPercent == nil)
+        #expect(unclassifiedFlash.statusTitle == "系统升级状态")
+        let unknown = try decode(#"{"fota_status":99,"total_flash_duration":3294}"#)
+        #expect(unknown.code == 99)
+        #expect(unknown.totalFlashDurationSeconds == 3294)
+        #expect(unknown.estimatedInstallationDurationLabel == nil)
+        #expect(unknown.statusTitle == "系统升级状态")
+        let missing = try decode(#"{"fota_status":3}"#)
+        #expect(missing.totalFlashDurationSeconds == nil)
+        #expect(missing.estimatedInstallationDurationLabel == nil)
+        #expect(missing.statusTitle == "系统升级状态")
     }
 
     @MainActor @Test func otaProgressRemainsAvailableWhenNormalVehicleStatusFails() async throws {
@@ -3293,6 +3945,13 @@ private final class VehicleIdentityScenario: @unchecked Sendable {
     private var imageConditionalETags: [String?] = []
     private var otaFixture: [String: Any]?
     private var normalStatusFails = false
+    private var tyreFixture: [String: Any]?
+
+    func setTelemetry(pressure: Double, sampleTime: Int64) {
+        lock.lock()
+        defer { lock.unlock() }
+        tyreFixture = ["front_left_wheel_press_bar": pressure, "sample_time": sampleTime]
+    }
 
     func setOTA(percent: Int, sampleTime: Int64, normalStatusFails: Bool) {
         lock.lock()
@@ -3345,6 +4004,7 @@ private final class VehicleIdentityScenario: @unchecked Sendable {
             "exterior_status": ["vehicle_state": 2],
             "soc_status": ["soc": 84]
         ]
+        if let tyreFixture { vehicle["tyre_status"] = tyreFixture }
         let body: [String: Any]
         switch path {
         case "/api/v1/vehicle/profile":
@@ -3623,4 +4283,75 @@ private final class RefreshURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() { work?.cancel() }
+}
+
+
+private final class NavigationShortcutFixture: @unchecked Sendable {
+    let client: BackendClient
+    private let key: String
+    private let session: URLSession
+    private let lock = NSLock()
+    private let replies: [String: String]
+    private var capturedPaths: [String] = []
+
+    init(replies: [String: String]) throws {
+        self.replies = replies
+        key = UUID().uuidString
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [NavigationShortcutURLProtocol.self]
+        session = URLSession(configuration: configuration)
+        client = BackendClient(configuration: try BackendConfiguration(baseURLString: "https://navigation-fixture.invalid", apiKey: key), session: session)
+        NavigationShortcutURLProtocol.register(self, key: key)
+    }
+
+    var paths: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return capturedPaths
+    }
+
+    func reply(_ path: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        capturedPaths.append(path)
+        return replies[path]
+    }
+
+    func cleanUp() {
+        session.invalidateAndCancel()
+        NavigationShortcutURLProtocol.unregister(key: key)
+    }
+}
+
+private final class NavigationShortcutURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var fixtures: [String: NavigationShortcutFixture] = [:]
+
+    static func register(_ fixture: NavigationShortcutFixture, key: String) {
+        lock.lock(); defer { lock.unlock() }
+        fixtures["Bearer " + key] = fixture
+    }
+
+    static func unregister(key: String) {
+        lock.lock(); defer { lock.unlock() }
+        fixtures.removeValue(forKey: "Bearer " + key)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        let fixture = Self.fixtures[request.value(forHTTPHeaderField: "Authorization") ?? ""]
+        Self.lock.unlock()
+        guard let url = request.url, let json = fixture?.reply(url.path) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(json.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

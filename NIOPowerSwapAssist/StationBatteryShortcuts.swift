@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import MapKit
 
 struct SwapStationEntity: AppEntity, Sendable {
     static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "换电站")
@@ -352,8 +353,303 @@ struct UnlockVehicleDoorsIntent: AppIntent {
     }
 }
 
+/// A resolved destination or a named favorite route. Siri can read the address
+/// and disambiguate candidates before any vehicle command is issued.
+struct NavigationDestinationEntity: AppEntity, Sendable {
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "导航目的地")
+    static var defaultQuery = NavigationDestinationQuery()
+
+    let id: String
+
+    @Property(title: "名称")
+    var name: String
+
+    @Property(title: "地址")
+    var address: String?
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(title: "\(name)", subtitle: address.map { "\($0)" })
+    }
+
+    init(id: String, name: String, address: String?) {
+        self.id = id
+        self.name = name
+        self.address = address
+    }
+
+    static func favorite(_ preset: SavedRoutePreset) -> Self {
+        let detail = [preset.customOrigin.map { "从" + $0.name + "出发" }, preset.summarySubtitle, preset.destination.address]
+            .compactMap { $0 }.joined(separator: " · ")
+        return Self(id: "favorite:" + preset.id.uuidString, name: preset.name, address: detail)
+    }
+
+    static func poi(_ poi: SendRoutePoiInput) -> Self? {
+        guard NavigationShortcutRoute.valid(poi), let data = try? JSONEncoder().encode(poi) else { return nil }
+        return Self(id: "poi:" + data.base64EncodedString(), name: poi.name, address: poi.address)
+    }
+}
+
+struct NavigationDestinationQuery: EntityStringQuery {
+    func entities(for identifiers: [String]) async throws -> [NavigationDestinationEntity] {
+        let presets = SavedRouteStore().loadPresets()
+        return identifiers.compactMap { identifier in
+            if let preset = presets.first(where: { "favorite:" + $0.id.uuidString == identifier }) {
+                return .favorite(preset)
+            }
+            return NavigationShortcutRoute.decodePOI(identifier).flatMap(NavigationDestinationEntity.poi)
+        }
+    }
+
+    func suggestedEntities() async throws -> [NavigationDestinationEntity] {
+        SavedRouteStore().loadPresets().map(NavigationDestinationEntity.favorite)
+    }
+
+    @MainActor
+    func entities(matching string: String) async throws -> [NavigationDestinationEntity] {
+        let query = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        let favorites = SavedRouteStore().loadPresets().filter {
+            $0.name.localizedCaseInsensitiveContains(query) || $0.destination.name.localizedCaseInsensitiveContains(query)
+        }
+        // Exact named favorites remain first-class destinations, including all
+        // stored waypoints. Do not mix an exact favorite with unrelated map POIs.
+        let exact = favorites.filter { $0.name.compare(query, options: .caseInsensitive) == .orderedSame }
+        if !exact.isEmpty { return exact.map(NavigationDestinationEntity.favorite) }
+
+        let configuration = try BackendSettingsStore.shared.configuration()
+        let client = BackendClient(configuration: configuration)
+        async let stations = try? client.searchSwapStations(name: query)
+        async let vehicle = try? client.fetchVehicleStatus()
+        let request = MKLocalSearch.Request()
+        request.naturalLanguageQuery = query
+        // Same map search provider and local bias as the interactive route sheet.
+        if let position = await vehicle?.data.positionStatus,
+           let lat = position.latitude, let lon = position.longitude {
+            let coordinate = VehicleCoordinate(latitude: lat, longitude: lon)
+            if coordinate.isValid {
+                request.region = MKCoordinateRegion(
+                    center: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+                    span: MKCoordinateSpan(latitudeDelta: 0.6, longitudeDelta: 0.6)
+                )
+            }
+        }
+        let mapResult = try? await MKLocalSearch(request: request).start()
+        let stationResult = await stations ?? []
+        try Task.checkCancellation()
+        let stationPOIs = stationResult.compactMap { station -> SendRoutePoiInput? in
+            guard station.hasValidCoordinates, let lat = station.latitude, let lon = station.longitude else { return nil }
+            return SendRoutePoiInput(name: station.name, address: station.address,
+                                     latitude: lat, longitude: lon, resourceID: station.stationID)
+        }
+        let mapPOIs = (mapResult?.mapItems ?? []).compactMap { item -> SendRoutePoiInput? in
+            let coordinate = item.placemark.coordinate
+            guard let name = item.name ?? item.placemark.title else { return nil }
+            return SendRoutePoiInput(name: name, address: item.placemark.title,
+                                     latitude: coordinate.latitude, longitude: coordinate.longitude)
+        }
+        var seen = Set<String>()
+        let entities = favorites.map(NavigationDestinationEntity.favorite)
+            + (stationPOIs + mapPOIs).compactMap(NavigationDestinationEntity.poi)
+        return Array(entities.filter { seen.insert($0.id).inserted }.prefix(30))
+    }
+}
+
+/// Resolved route payload; never infer a POI from text or discard stored waypoints.
+struct NavigationShortcutRoute: Equatable, Sendable {
+    let destination: SendRoutePoiInput
+    let poiList: [SendRoutePoiInput]
+    let includeChargeStops: Bool
+    let preferredPlanTag: String?
+    let favoriteID: UUID?
+
+    static func valid(_ poi: SendRoutePoiInput) -> Bool {
+        !poi.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && VehicleCoordinate(latitude: poi.latitude, longitude: poi.longitude).isValid
+    }
+
+    static func decodePOI(_ id: String) -> SendRoutePoiInput? {
+        guard id.hasPrefix("poi:"), id.count <= 8192,
+              let data = Data(base64Encoded: String(id.dropFirst(4))),
+              let poi = try? JSONDecoder().decode(SendRoutePoiInput.self, from: data),
+              valid(poi) else { return nil }
+        return poi
+    }
+
+    static func resolve(id: String, presets: [SavedRoutePreset], includeChargeStops: Bool) -> Self? {
+        if id.hasPrefix("favorite:") {
+            guard let preset = presets.first(where: { "favorite:" + $0.id.uuidString == id }) else { return nil }
+            let points = preset.draft.buildRequestPOIs()
+            guard !points.isEmpty, points.allSatisfy(valid) else { return nil }
+            return Self(destination: preset.destination, poiList: points,
+                        includeChargeStops: preset.enableEnergyPlanning,
+                        preferredPlanTag: preset.preferredPlanTag, favoriteID: preset.id)
+        }
+        guard let poi = decodePOI(id) else { return nil }
+        let points = RouteDraft(destination: poi).buildRequestPOIs()
+        return Self(destination: poi, poiList: points, includeChargeStops: includeChargeStops,
+                    preferredPlanTag: nil, favoriteID: nil)
+    }
+
+    var defaultPayload: SendRouteInput {
+        SendRouteInput(poiList: poiList, autoPlan: true, includeChargeStops: includeChargeStops)
+    }
+
+    func selectedPayload(from plan: PlanRouteOutcome) -> SendRouteInput? {
+        guard let preferredPlanTag, let option = plan.plans.first(where: { $0.tagDesc == preferredPlanTag }),
+              let routeID = option.routeID, !routeID.isEmpty else { return nil }
+        return SendRouteInput(poiList: option.poiList, driver: option.driver, routeID: routeID,
+                              includeChargeStops: includeChargeStops)
+    }
+}
+
+enum NavigationShortcutError: LocalizedError {
+    case invalidDestination, unavailable, canceled, unresolvedConfirmation, preferredRouteUnavailable, configurationChanged
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidDestination: "该目的地已失效，请重新选择。"
+        case .unavailable: "当前车辆暂不支持发送导航。"
+        case .canceled: "已取消发送导航。"
+        case .unresolvedConfirmation: "车机要求进一步确认，尚未完成发送，请在 App 路线规划页处理。"
+        case .preferredRouteUnavailable: "已收藏的路线方案暂不可用，请在 App 中选择其他方案。"
+        case .configurationChanged: "车辆配置已变化，请重新执行捷径。"
+        }
+    }
+}
+
+struct NavigationShortcutPopupChoice: Equatable, Sendable {
+    let title: String
+    let action: Int
+
+    static func choices(_ popup: SendRoutePopup) -> [Self] {
+        [(popup.leftBtnText, popup.leftBtnAction), (popup.rightBtnText, popup.rightBtnAction)]
+            .compactMap { text, action in
+                guard let text, let action else { return nil }
+                let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !title.isEmpty, !["取消", "暂不发送", "不发送", "cancel"].contains(title.lowercased()) else { return nil }
+                return Self(title: title, action: action)
+            }
+    }
+}
+
+enum NavigationShortcutExecutor {
+    /// Once Siri resolves the intended destination, execute one send directly.
+    /// Replay a token only for a user-selected upstream action. No auto retries.
+    static func execute(
+        route: NavigationShortcutRoute,
+        client: BackendClient,
+        choose: (SendRoutePopup, [NavigationShortcutPopupChoice]) async throws -> Int?,
+        verifyConfiguration: () throws -> Void
+    ) async throws -> String {
+        let feature = try await client.fetchSendRouteSwitch()
+        guard feature.enabled, feature.exposeSendVehicleButton != false else {
+            throw NavigationShortcutError.unavailable
+        }
+        let payload: SendRouteInput
+        if route.preferredPlanTag != nil, route.includeChargeStops {
+            let result = try await client.planRouteToVehicle(route.poiList, includeChargeStops: route.includeChargeStops)
+            guard let selected = route.selectedPayload(from: result) else {
+                throw NavigationShortcutError.preferredRouteUnavailable
+            }
+            payload = selected
+        } else {
+            payload = route.defaultPayload
+        }
+        try verifyConfiguration()
+        try Task.checkCancellation()
+        var outcome = try await client.sendRouteToVehicle(payload)
+        // A second distinct upstream prompt may follow. Each token requires
+        // a separate user choice; never retry a consumed token or auto-confirm.
+        for _ in 0..<2 {
+            guard let popup = outcome.popupMessage else { break }
+            let choices = NavigationShortcutPopupChoice.choices(popup)
+            guard let token = outcome.confirmationToken, !choices.isEmpty else {
+                throw NavigationShortcutError.unresolvedConfirmation
+            }
+            guard let action = try await choose(popup, choices) else {
+                throw NavigationShortcutError.canceled
+            }
+            guard choices.contains(where: { $0.action == action }) else {
+                throw NavigationShortcutError.unresolvedConfirmation
+            }
+            try verifyConfiguration()
+            try Task.checkCancellation()
+            outcome = try await client.confirmSendRouteToVehicle(token: token, btnAction: action)
+        }
+        guard outcome.status == "completed", outcome.popupMessage == nil else {
+            throw NavigationShortcutError.unresolvedConfirmation
+        }
+        // Backend confirms upstream accepted the send, not that car started navigation.
+        return "已提交前往\(route.destination.name)的导航，蔚来已接受发送请求，请在车机确认。"
+    }
+}
+
+struct SendNavigationDestinationIntent: AppIntent {
+    static var title: LocalizedStringResource = "发送目的地到车机"
+    static var description = IntentDescription("直接将已选目的地或收藏路线发送到蔚来车机，无需额外确认。多个同名地点由 Siri 先消歧，仅车机强制要求时再按提示选择。")
+    static var openAppWhenRun = false
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
+
+    @Parameter(title: "目的地", requestValueDialog: "你要导航去哪里？",
+               requestDisambiguationDialog: "请选择准确的目的地。")
+    var destination: NavigationDestinationEntity
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("发送导航到 \(\.$destination)")
+    }
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog & ReturnsValue<String> {
+        let store = SavedRouteStore()
+        guard let route = NavigationShortcutRoute.resolve(id: destination.id, presets: store.loadPresets(),
+                                                           includeChargeStops: store.defaultEnableEnergyPlanning) else {
+            throw NavigationShortcutError.invalidDestination
+        }
+        let settings = BackendSettingsStore.shared
+        let config = try settings.configuration()
+        let client = BackendClient(configuration: config)
+        let spoken = try await NavigationShortcutExecutor.execute(
+            route: route, client: client,
+            choose: { popup, choices in
+                let detail = popup.content ?? "车机要求进一步确认发送方式。"
+                if #available(iOS 26.0, *) {
+                    // Include original upstream button titles, not invented actions.
+                    let options = choices.enumerated().map { index, choice in
+                        IntentChoiceOption(title: LocalizedStringResource(stringLiteral: "\(index + 1). \(choice.title)"))
+                    }
+                    let selected = try await requestChoice(between: options + [.cancel],
+                                                           dialog: IntentDialog(stringLiteral: detail))
+                    guard let index = options.firstIndex(of: selected) else { return nil }
+                    return choices[index].action
+                } else if choices.count == 1, let choice = choices.first {
+                    try await requestConfirmation(dialog: IntentDialog(stringLiteral: detail + "。确认选择" + choice.title + "吗？"))
+                    return choice.action
+                }
+                throw NavigationShortcutError.unresolvedConfirmation
+            },
+            verifyConfiguration: {
+                guard try settings.configuration() == config else {
+                    throw NavigationShortcutError.configurationChanged
+                }
+            }
+        )
+        if let id = route.favoriteID { store.markUsed(id: id) }
+        return .result(value: spoken, dialog: IntentDialog(stringLiteral: spoken))
+    }
+}
+
 struct NIOPowerSwapAssistShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: SendNavigationDestinationIntent(),
+            phrases: [
+                "用 \(.applicationName) 导航去 \(\.$destination)",
+                "用 \(.applicationName) 导航到 \(\.$destination)",
+                "用 \(.applicationName) 发送导航"
+            ],
+            shortTitle: "发送导航",
+            systemImageName: "location.fill"
+        )
         AppShortcut(
             intent: QueryStationBatteryIntent(),
             phrases: [

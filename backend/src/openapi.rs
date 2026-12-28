@@ -2743,6 +2743,76 @@ fn schemas() -> Value {
             Some(&["order_no", "occurred_at"]),
         ),
     );
+    add(
+        "SwapReceipt",
+        object(
+            "订单详情中的已知原始字段（白名单）；不包含原始 JSON。金额单位为人民币元。",
+            &[
+                (
+                    "is_paid",
+                    opt(
+                        boolean("是否已支付。"),
+                        "未上报则为 null；false 表示未支付。",
+                    ),
+                ),
+                (
+                    "is_free_swap",
+                    opt(
+                        boolean("是否免费换电。"),
+                        "未上报则为 null；不根据零金额推断。",
+                    ),
+                ),
+                (
+                    "origin_price_cny",
+                    opt(number("原价，元。"), "仅订单详情原价。"),
+                ),
+                (
+                    "actual_price_cny",
+                    opt(
+                        number("详情优惠后金额，元。"),
+                        "尚未确认 is_paid 时不代表成功结算。",
+                    ),
+                ),
+                (
+                    "origin_electricity_fee_cny",
+                    opt(number("优惠前电费，元。"), "仅详情值。"),
+                ),
+                (
+                    "origin_service_fee_cny",
+                    opt(number("优惠前服务费，元。"), "仅详情值。"),
+                ),
+                (
+                    "coupon_electricity_discount_cny",
+                    opt(number("优惠券电费减免，元。"), "来自详情分转元。"),
+                ),
+                (
+                    "coupon_service_discount_cny",
+                    opt(number("优惠券服务费减免，元。"), "来自详情分转元。"),
+                ),
+                (
+                    "started_at",
+                    opt(date_time("开始时间。"), "未上报则为 null。"),
+                ),
+                (
+                    "finished_at",
+                    opt(date_time("完成时间。"), "未上报则为 null。"),
+                ),
+                (
+                    "order_created_at",
+                    opt(date_time("订单创建时间。"), "未上报则为 null。"),
+                ),
+                (
+                    "target_battery_cap_level",
+                    opt(integer("目标电池容量等级。"), "上游原始等级代码，非 kWh。"),
+                ),
+                (
+                    "battery_cap_level",
+                    opt(integer("电池容量等级。"), "上游原始等级代码，非 kWh。"),
+                ),
+            ],
+            None,
+        ),
+    );
     let mut event = vec![
         ("id", text("本地记录 ID。")),
         ("status", text("confirmed 或 observed_candidate。")),
@@ -2762,6 +2832,13 @@ fn schemas() -> Value {
         ("price_currency", opt(text("货币。"), "货币代码。")),
         ("price_description", opt(text("支付说明。"), "支付说明。")),
         ("payment_items", array("SwapPaymentItem", "支付分项。")),
+        (
+            "receipt",
+            opt(
+                reference("SwapReceipt"),
+                "可选结构化订单明细；旧记录缺少明细时为 null。",
+            ),
+        ),
         (
             "exact_energy_kwh",
             opt(number("精确电量。"), "仅来自订单的精确换电量，kWh。"),
@@ -3037,6 +3114,171 @@ fn schemas() -> Value {
         ),
     );
     add(
+        "VehicleJourneyMetrics",
+        object(
+            "行程详情原始指标。缺失、无效及负值哨兵保留为 null；不推断单位或含义。能量回收比例 reg_eng_pct 不作为互斥耗能占比。",
+            &[
+                (
+                    "dri_eng_pct",
+                    opt(number("上游原始数值。"), "上游 dri_eng_pct；未提供则为空。"),
+                ),
+                (
+                    "adas_eng_pct",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 adas_eng_pct；未提供则为空。",
+                    ),
+                ),
+                (
+                    "hv_ass_eng_pct",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 hv_ass_eng_pct；未提供则为空。",
+                    ),
+                ),
+                (
+                    "hvh_eng_pct",
+                    opt(number("上游原始数值。"), "上游 hvh_eng_pct；未提供则为空。"),
+                ),
+                (
+                    "lv_ass_eng_pct",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 lv_ass_eng_pct；未提供则为空。",
+                    ),
+                ),
+                (
+                    "reg_eng_pct",
+                    opt(number("上游原始数值。"), "上游 reg_eng_pct；未提供则为空。"),
+                ),
+                (
+                    "start_dump_energy",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 start_dump_energy；未提供则为空。",
+                    ),
+                ),
+                (
+                    "end_dump_energy",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 end_dump_energy；未提供则为空。",
+                    ),
+                ),
+                (
+                    "start_soc",
+                    opt(number("上游原始数值。"), "上游 start_soc；未提供则为空。"),
+                ),
+                (
+                    "end_soc",
+                    opt(number("上游原始数值。"), "上游 end_soc；未提供则为空。"),
+                ),
+                (
+                    "start_remaining_range",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 start_remaining_range；未提供则为空。",
+                    ),
+                ),
+                (
+                    "end_remaining_range",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 end_remaining_range；未提供则为空。",
+                    ),
+                ),
+                (
+                    "trip_average_drive_consum",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 trip_average_drive_consum；未提供则为空。",
+                    ),
+                ),
+                (
+                    "nop_duration",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_duration；未提供则为空。",
+                    ),
+                ),
+                (
+                    "np_duration",
+                    opt(number("上游原始数值。"), "上游 np_duration；未提供则为空。"),
+                ),
+                (
+                    "nop_odometer",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_odometer；未提供则为空。",
+                    ),
+                ),
+                (
+                    "np_odometer",
+                    opt(number("上游原始数值。"), "上游 np_odometer；未提供则为空。"),
+                ),
+                (
+                    "nop_mileage",
+                    opt(number("上游原始数值。"), "上游 nop_mileage；未提供则为空。"),
+                ),
+                (
+                    "np_mileage",
+                    opt(number("上游原始数值。"), "上游 np_mileage；未提供则为空。"),
+                ),
+                (
+                    "nop_freeway_duration",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_freeway_duration；未提供则为空。",
+                    ),
+                ),
+                (
+                    "nop_freeway_odometer",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_freeway_odometer；未提供则为空。",
+                    ),
+                ),
+                (
+                    "nop_urban_duration",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_urban_duration；未提供则为空。",
+                    ),
+                ),
+                (
+                    "nop_urban_odometer",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_urban_odometer；未提供则为空。",
+                    ),
+                ),
+                (
+                    "nop_touch_trip_count",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_touch_trip_count；未提供则为空。",
+                    ),
+                ),
+                (
+                    "zero_hard_brake",
+                    json!({"anyOf":[{"type":"boolean"},{"type":"number"},{"type":"string"},{"type":"null"}],"description":"上游原始标记/代码。"}),
+                ),
+                (
+                    "zero_touch",
+                    json!({"anyOf":[{"type":"boolean"},{"type":"number"},{"type":"string"},{"type":"null"}],"description":"上游原始标记/代码。"}),
+                ),
+                (
+                    "weather_code",
+                    opt(
+                        text("上游天气代码。"),
+                        "上游 entertainment.weather.code；未提供则为空。",
+                    ),
+                ),
+            ],
+            Some(&[]),
+        ),
+    );
+    add(
         "VehicleTrip",
         object(
             "NIO 官方行程及实际详情返回的能耗。",
@@ -3096,6 +3338,13 @@ fn schemas() -> Value {
                     opt(integer("急转弯次数。"), "急转弯次数。"),
                 ),
                 ("is_combined", boolean("是否为上游合并行程。")),
+                (
+                    "journey_metrics",
+                    opt(
+                        reference("VehicleJourneyMetrics"),
+                        "可选行程详情指标；历史行程可能没有。",
+                    ),
+                ),
             ],
             None,
         ),
@@ -4136,6 +4385,7 @@ mod tests {
             "SwapPaymentItem",
             "ImportedBattery",
             "ImportedOrder",
+            "SwapReceipt",
             "SwapEvent",
             "SwapEventPage",
             "ActiveServiceOrder",
@@ -4150,6 +4400,7 @@ mod tests {
             "VehicleChargingSession",
             "VehicleChargingSessionPage",
             "VehicleTripLocation",
+            "VehicleJourneyMetrics",
             "VehicleTrip",
             "VehicleTripPage",
             "VehicleTripTrack",

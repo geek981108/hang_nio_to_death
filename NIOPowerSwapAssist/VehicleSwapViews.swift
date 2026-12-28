@@ -230,6 +230,13 @@ struct SwapEventRow: View {
     }
 
     private var priceLabel: String {
+        if let receipt = event.receipt {
+            if receipt.isPaid == false { return "未支付" }
+            if let amount = receipt.actualPriceCNY {
+                return moneyLabel(amount)
+            }
+            if receipt.isPaid == true { return "实付未知" }
+        }
         if let amount = event.priceAmount { return moneyLabel(amount) }
         return event.priceDescription ?? "价格未知"
     }
@@ -374,15 +381,42 @@ struct SwapEventDetailView: View {
                 .font(.headline)
             if let orderNo = event.orderNo { detailLine("订单号", orderNo) }
             if let description = event.priceDescription { detailLine("支付说明", description) }
-            ForEach(Array(event.paymentItems.enumerated()), id: \.offset) { _, item in
-                detailLine(item.name, moneyLabel(item.amount))
+            if let receipt = event.receipt {
+                if let paid = receipt.isPaid { detailLine("支付状态", paid ? "已支付" : "未支付") }
+                if receipt.isFreeSwap == true { detailLine("免费换电", "是") }
+                if let fee = receipt.originElectricityFeeCNY { detailLine("原电费", moneyLabel(fee)) }
+                if let fee = receipt.originServiceFeeCNY { detailLine("原服务费", moneyLabel(fee)) }
+                if receipt.originElectricityFeeCNY == nil && receipt.originServiceFeeCNY == nil && receipt.couponDiscountCNY == nil {
+                    ForEach(Array(event.paymentItems.enumerated()), id: \.offset) { _, item in
+                        detailLine(item.name, moneyLabel(item.amount))
+                    }
+                }
+                if let gross = receipt.originPriceCNY { detailLine("优惠前金额", moneyLabel(gross)) }
+                if let coupon = receipt.couponDiscountCNY { detailLine("优惠券减免", moneyLabel(coupon)) }
+                if let actual = receipt.actualPriceCNY {
+                    Divider()
+                    detailLine(receipt.isPaid == true ? "实付" : "优惠后金额（支付待确认）", moneyLabel(actual))
+                        .fontWeight(.semibold)
+                } else if let amount = event.priceAmount {
+                    detailLine("订单金额（未核实实付）", moneyLabel(amount))
+                }
+                if let start = receipt.startedAt.flatMap(VehicleDateParser.parse) {
+                    detailLine("换电开始", formatDateTime(start))
+                }
+                if let finish = receipt.finishedAt.flatMap(VehicleDateParser.parse) {
+                    detailLine("换电结束", formatDateTime(finish))
+                }
+            } else {
+                ForEach(Array(event.paymentItems.enumerated()), id: \.offset) { _, item in
+                    detailLine(item.name, moneyLabel(item.amount))
+                }
+                if let amount = event.priceAmount {
+                    if !event.paymentItems.isEmpty { Divider() }
+                    detailLine("订单金额", moneyLabel(amount))
+                        .fontWeight(.semibold)
+                }
             }
-            if let amount = event.priceAmount {
-                if !event.paymentItems.isEmpty { Divider() }
-                detailLine("实付", moneyLabel(amount))
-                    .fontWeight(.semibold)
-            }
-            if event.orderNo == nil && event.priceDescription == nil && event.paymentItems.isEmpty {
+            if event.receipt == nil && event.orderNo == nil && event.priceDescription == nil && event.paymentItems.isEmpty {
                 Text("暂无更多订单费用信息")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -419,6 +453,13 @@ struct SwapEventDetailView: View {
     }
 
     private var priceLabel: String {
+        if let receipt = event.receipt {
+            if receipt.isPaid == false { return "未支付" }
+            if let amount = receipt.actualPriceCNY {
+                return moneyLabel(amount)
+            }
+            if receipt.isPaid == true { return "实付未知" }
+        }
         if let amount = event.priceAmount { return moneyLabel(amount) }
         return event.priceDescription ?? "价格未知"
     }

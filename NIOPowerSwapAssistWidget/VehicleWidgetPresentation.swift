@@ -19,6 +19,60 @@ struct RefreshVehicleWidgetIntent: AppIntent {
   }
 }
 
+/// Widget-specific subset of the OTA response; no OTA inference from exterior state.
+struct WidgetOTAInstallation: Decodable, Equatable, Sendable {
+  let code: Int?
+  let duration: Int64?
+  let progress: Double?
+  let sampleTime: Int64?
+
+  enum CodingKeys: String, CodingKey {
+    case code = "fota_status"
+    case duration = "total_flash_duration"
+    case flashProgress = "flash_progress"
+    case installPercent = "install_percent"
+    case sampleTime = "sample_time"
+  }
+
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    func integer(_ key: CodingKeys) -> Int64? {
+      (try? values.decode(Int64.self, forKey: key))
+        ?? (try? values.decode(String.self, forKey: key)).flatMap {
+          Int64($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+    func progressValue(_ key: CodingKeys, maximum: Double = 100) -> Double? {
+      let value = (try? values.decode(Double.self, forKey: key))
+        ?? (try? values.decode(String.self, forKey: key)).flatMap {
+          Double($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+      guard let value, value.isFinite, (0...maximum).contains(value) else { return nil }
+      return value
+    }
+    code = integer(.code).flatMap(Int.init(exactly:))
+    duration = integer(.duration).flatMap { $0 > 0 ? $0 : nil }
+    progress = code == 4 ? (progressValue(.flashProgress, maximum: 1000).map { $0 / 10 } ?? progressValue(.installPercent)) : progressValue(.installPercent)
+    sampleTime = integer(.sampleTime)
+  }
+
+  func isConfirmed(
+    at now: Date, exteriorCode: Int? = nil, exteriorSampledAt: Date? = nil,
+    swapping: Int? = nil
+  ) -> Bool {
+    guard code == 3 || code == 4, duration != nil || progress != nil,
+          let sampleTime, sampleTime > 0, swapping.map({ $0 == 0 }) ?? true else { return false }
+    let seconds = sampleTime < 10_000_000_000 ? Double(sampleTime) : Double(sampleTime) / 1000
+    let age = now.timeIntervalSince1970 - seconds
+    if (-60...300).contains(age) { return true }
+    guard exteriorCode == 4, swapping == 0, let exteriorSampledAt,
+          (-60...300).contains(now.timeIntervalSince(exteriorSampledAt)),
+          exteriorSampledAt.timeIntervalSince1970 >= seconds else { return false }
+    let correlationWindow = max(1800, min(21600, Double(duration ?? 0) + 1800))
+    return (0...correlationWindow).contains(age)
+  }
+}
+
 struct WidgetVehicleSnapshot: Equatable, Sendable {
   let isConnected: Bool
   let stateCode: Int?
@@ -85,7 +139,7 @@ struct WidgetVehicleSnapshot: Equatable, Sendable {
     switch stateCode {
     case 1: return "行驶中"
     case 2: return "已驻车"
-    case 4: return "正在换电"
+    case 4: return "车辆状态待确认 (4)"
     default: return isConnected ? "车辆在线" : "车辆离线"
     }
   }

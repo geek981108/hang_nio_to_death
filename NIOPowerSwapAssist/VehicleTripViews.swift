@@ -175,6 +175,11 @@ struct VehicleTripDetailView: View {
                 mapCard
                 routeCard
                 metricsCard
+                if let metrics = trip.journeyMetrics {
+                    VehicleTripEnergyCard(metrics: metrics)
+                    VehicleTripBatteryCard(metrics: metrics)
+                    VehicleTripAssistCard(metrics: metrics, trip: trip)
+                }
                 if speedSamples.count >= 3 {
                     speedChartCard
                 }
@@ -219,14 +224,6 @@ struct VehicleTripDetailView: View {
             guard let speed = point.speedKPH, speed.isFinite, speed >= 0 else { return nil }
             return (point.sampledAt, speed)
         }
-    }
-
-    private var assistedDrivingPercent: Int? {
-        let labeled = trackPoints.compactMap(\.npStatus)
-        guard !labeled.isEmpty else { return nil }
-        let activeCount = labeled.filter { $0 > 0 }.count
-        guard activeCount > 0 else { return nil }
-        return Int((Double(activeCount) / Double(labeled.count) * 100).rounded())
     }
 
     private var hasDrivingBehaviorData: Bool {
@@ -337,10 +334,6 @@ struct VehicleTripDetailView: View {
             HStack(spacing: 6) {
                 Circle().fill(AppPalette.green).frame(width: 7, height: 7)
                 Text("官方轨迹 · \(trackPoints.count) 点")
-                if let npPercent = assistedDrivingPercent {
-                    Text("· 领航 \(npPercent)%")
-                        .foregroundStyle(AppPalette.blue)
-                }
             }
             .font(.caption.weight(.semibold).monospacedDigit())
             .padding(.horizontal, 11)
@@ -623,5 +616,221 @@ struct VehicleTripDetailView: View {
     private func formatDuration(_ minutes: Int) -> String {
         if minutes >= 60 { return "\(minutes / 60) 小时 \(minutes % 60) 分" }
         return "\(minutes) 分钟"
+    }
+}
+
+
+/// Upstream trip summaries are independent of the asynchronous GPS track.
+private struct VehicleTripEnergyCard: View {
+    let metrics: VehicleJourneyMetrics
+    private let labels = ["驱动电耗", "辅助驾驶", "高压辅助系统", "高压加热系统", "低压辅助系统"]
+    private let colors = [AppPalette.blue, AppPalette.violet, AppPalette.amber, AppPalette.red, AppPalette.graphite]
+
+    var body: some View {
+        let shares = metrics.energyShares
+        let recovery = VehicleJourneyMetrics.percent(metrics.regEngPct)
+        if shares.contains(where: { $0 != nil }) || recovery != nil {
+            VStack(alignment: .leading, spacing: 15) {
+                HStack {
+                    Label("能耗构成", systemImage: "chart.pie.fill").font(.headline)
+                    Spacer()
+                    Text("行程上报").font(.caption).foregroundStyle(.secondary)
+                }
+
+                if metrics.hasCompleteEnergyBreakdown {
+                    let total = shares.compactMap { $0 }.reduce(0, +)
+                    GeometryReader { geometry in
+                        HStack(spacing: 0) {
+                            ForEach(shares.indices, id: \.self) { index in
+                                if let share = shares[index], share > 0 {
+                                    Rectangle().fill(colors[index])
+                                        .frame(width: geometry.size.width * share / total)
+                                }
+                            }
+                        }
+                    }
+                    .frame(height: 15)
+                    .clipShape(Capsule())
+                    .accessibilityHidden(true)
+                }
+
+                if shares.contains(where: { $0 != nil }) {
+                    VStack(spacing: 12) {
+                        ForEach(shares.indices, id: \.self) { index in
+                            HStack(spacing: 10) {
+                                Circle().fill(colors[index]).frame(width: 9, height: 9)
+                                Text(labels[index]).font(.subheadline)
+                                Spacer()
+                                Text(shares[index].map { $0.formatted(.number.precision(.fractionLength(0...1))) + "%" } ?? "暂无")
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(shares[index] == nil ? Color.secondary : Color.primary)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                    if !metrics.hasCompleteEnergyBreakdown {
+                        Text("分项数据不完整或合计不一致，暂不绘制整车电耗构成。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+
+                if let recovery {
+                    HStack(alignment: .center, spacing: 12) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(AppPalette.green)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("能量回收").font(.subheadline.weight(.semibold))
+                            Text("独立上报比例，不计入上方构成")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(recovery.formatted(.number.precision(.fractionLength(0...1))) + "%")
+                            .font(.title3.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(AppPalette.green)
+                    }
+                    .padding(12)
+                    .background(AppPalette.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 14))
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .nioCard(cornerRadius: 22, padding: 18)
+        }
+    }
+}
+
+private struct VehicleTripBatteryCard: View {
+    let metrics: VehicleJourneyMetrics
+
+    var body: some View {
+        let startSoc = VehicleJourneyMetrics.percent(metrics.startSoc)
+        let endSoc = VehicleJourneyMetrics.percent(metrics.endSoc)
+        if startSoc != nil || endSoc != nil || metrics.startRemainingRange != nil || metrics.endRemainingRange != nil {
+            VStack(alignment: .leading, spacing: 14) {
+                Label("出发与到达", systemImage: "battery.75percent").font(.headline)
+                VStack(spacing: 12) {
+                    HStack {
+                        endpoint("出发", soc: startSoc, range: metrics.startRemainingRange)
+                        Image(systemName: "arrow.right")
+                            .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        endpoint("到达", soc: endSoc, range: metrics.endRemainingRange)
+                    }
+                    if let startSoc, let endSoc {
+                        Divider()
+                        HStack {
+                            Text("电量变化").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Text((endSoc - startSoc).formatted(.number.sign(strategy: .always()).precision(.fractionLength(0...1))) + " 个百分点")
+                                .font(.subheadline.weight(.medium).monospacedDigit())
+                        }
+                    }
+                }
+                .padding(14)
+                .background(AppPalette.canvas, in: RoundedRectangle(cornerRadius: 14))
+            }
+            .nioCard(cornerRadius: 22, padding: 18)
+        }
+    }
+
+    private func endpoint(_ title: String, soc: Double?, range: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(soc.map { $0.formatted(.number.precision(.fractionLength(0...1))) + "%" } ?? "暂无")
+                .font(.system(.title2, design: .rounded).weight(.semibold).monospacedDigit())
+                .foregroundStyle(AppPalette.green)
+            Text(range.map { "剩余 " + $0.formatted(.number.precision(.fractionLength(0...1))) + " km" } ?? "续航暂无")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct VehicleTripAssistCard: View {
+    let metrics: VehicleJourneyMetrics
+    let trip: VehicleTrip
+
+    var body: some View {
+        let nopShare = VehicleJourneyMetrics.distanceShare(metrics.nopOdometer, total: trip.distanceKilometers)
+        let npShare = VehicleJourneyMetrics.distanceShare(metrics.npOdometer, total: trip.distanceKilometers)
+        let hasNOP = metrics.nopOdometer != nil || metrics.nopDuration != nil
+        let hasNP = metrics.npOdometer != nil || metrics.npDuration != nil
+        if hasNOP || hasNP || metrics.nopFreewayOdometer != nil || metrics.nopUrbanOdometer != nil {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Label("辅助驾驶", systemImage: "steeringwheel").font(.headline)
+                    Spacer()
+                    Text("行程上报").font(.caption).foregroundStyle(.secondary)
+                }
+                if hasNOP {
+                    summary("NOP", distance: metrics.nopOdometer, duration: metrics.nopDuration, share: nopShare)
+                }
+                if hasNP {
+                    summary("NP", distance: metrics.npOdometer, duration: metrics.npDuration, share: npShare)
+                }
+                if metrics.nopFreewayOdometer != nil || metrics.nopUrbanOdometer != nil {
+                    HStack(spacing: 10) {
+                        roadTile("NOP 高速", distance: metrics.nopFreewayOdometer)
+                        roadTile("NOP 城区", distance: metrics.nopUrbanOdometer)
+                    }
+                }
+                Text("上报数据暂按公里、秒换算，单位尚待确认。NOP、NP 分开统计，不合计；占比按里程估算。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .nioCard(cornerRadius: 22, padding: 18)
+        }
+    }
+
+    private func summary(_ title: String, distance: Double?, duration: Double?, share: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title).font(.headline)
+                Spacer()
+                Text(share.map { $0.formatted(.percent.precision(.fractionLength(0...1))) } ?? "占比暂无")
+                    .font(.title3.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(AppPalette.blue)
+            }
+            if let share {
+                GeometryReader { geometry in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(AppPalette.blue.opacity(0.12))
+                        Capsule().fill(AppPalette.blue)
+                            .frame(width: geometry.size.width * share)
+                    }
+                }
+                .frame(height: 7)
+                .accessibilityHidden(true)
+            }
+            HStack {
+                Text(share == nil && distance != nil ? "里程待确认" : distanceLabel(distance))
+                Spacer()
+                Text(durationLabel(duration))
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+        .padding(13)
+        .background(AppPalette.canvas, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func roadTile(_ title: String, distance: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(distanceLabel(distance)).font(.subheadline.weight(.semibold).monospacedDigit())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(AppPalette.canvas, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func distanceLabel(_ distance: Double?) -> String {
+        guard let distance, distance <= trip.distanceKilometers else { return "里程暂无" }
+        return distance.formatted(.number.precision(.fractionLength(0...2))) + " km"
+    }
+
+    private func durationLabel(_ duration: Double?) -> String {
+        guard let duration, duration <= Double(trip.durationMinutes) * 60 + 59 else { return "时长暂无" }
+        return (duration / 60).formatted(.number.precision(.fractionLength(0...1))) + " 分钟"
     }
 }

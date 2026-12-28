@@ -126,9 +126,35 @@ private struct NIOVehicleStatusResponse: Decodable, Sendable {
 
   struct ExteriorStatus: Decodable, Sendable {
     let vehicleState: Int?
+    let sampleTime: Int64?
 
     enum CodingKeys: String, CodingKey {
       case vehicleState = "vehicle_state"
+      case sampleTime = "sample_time"
+    }
+
+    init(from decoder: Decoder) throws {
+      let values = try decoder.container(keyedBy: CodingKeys.self)
+      vehicleState = try values.decodeIfPresent(Int.self, forKey: .vehicleState)
+      sampleTime = (try? values.decode(Int64.self, forKey: .sampleTime))
+        ?? (try? values.decode(String.self, forKey: .sampleTime)).flatMap {
+          Int64($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    var sampledAt: Date? {
+      guard let sampleTime, sampleTime > 0 else { return nil }
+      let seconds = sampleTime < 10_000_000_000 ? Double(sampleTime) : Double(sampleTime) / 1000
+      return Date(timeIntervalSince1970: seconds)
+    }
+
+    static func mostRecent(_ primary: Self?, _ fallback: Self?) -> Self? {
+      guard primary?.vehicleState != nil else { return fallback }
+      guard fallback?.vehicleState != nil else { return primary }
+      if let fallbackTime = fallback?.sampledAt, fallbackTime > (primary?.sampledAt ?? .distantPast) {
+        return fallback
+      }
+      return primary
     }
   }
 
@@ -210,6 +236,7 @@ private struct NIOWidgetInfoResponse: Decodable, Sendable {
     let specialStatus: NIOVehicleStatusResponse.SpecialStatus?
     let socStatus: NIOVehicleStatusResponse.SOCStatus?
     let doorStatus: DoorStatus?
+    let otaInstallation: WidgetOTAInstallation?
 
     enum CodingKeys: String, CodingKey {
       case vehicleID = "vehicle_id"
@@ -218,6 +245,18 @@ private struct NIOWidgetInfoResponse: Decodable, Sendable {
       case specialStatus = "special_status"
       case socStatus = "soc_status"
       case doorStatus = "door_status"
+      case otaInstallation = "fota_status"
+    }
+
+    init(from decoder: Decoder) throws {
+      let values = try decoder.container(keyedBy: CodingKeys.self)
+      vehicleID = try values.decode(String.self, forKey: .vehicleID)
+      connectionStatus = try values.decodeIfPresent(NIOVehicleStatusResponse.ConnectionStatus.self, forKey: .connectionStatus)
+      exteriorStatus = try values.decodeIfPresent(NIOVehicleStatusResponse.ExteriorStatus.self, forKey: .exteriorStatus)
+      specialStatus = try values.decodeIfPresent(NIOVehicleStatusResponse.SpecialStatus.self, forKey: .specialStatus)
+      socStatus = try values.decodeIfPresent(NIOVehicleStatusResponse.SOCStatus.self, forKey: .socStatus)
+      doorStatus = try values.decodeIfPresent(DoorStatus.self, forKey: .doorStatus)
+      otaInstallation = try? values.decode(WidgetOTAInstallation.self, forKey: .otaInstallation)
     }
   }
 }
@@ -255,15 +294,23 @@ private struct WidgetBackendClient: Sendable {
     }
     let statusSpecial = vehicleStatus.data.specialStatus
     let widgetSpecial = widgetStatus.specialStatus
+    let swapFlag = statusSpecial?.swapping ?? widgetSpecial?.swapping
+    let swapping = (swapFlag ?? 0) != 0
+    let exterior = NIOVehicleStatusResponse.ExteriorStatus.mostRecent(
+      vehicleStatus.data.exteriorStatus, widgetStatus.exteriorStatus
+    )
+    let observedOTA = !swapping && widgetStatus.otaInstallation?.isConfirmed(
+      at: .now, exteriorCode: exterior?.vehicleState,
+      exteriorSampledAt: exterior?.sampledAt, swapping: swapFlag
+    ) == true
     return WidgetVehicleSnapshot(
       isConnected: vehicleStatus.data.connectionStatus?.connected
         ?? widgetStatus.connectionStatus?.connected
         ?? false,
-      stateCode: vehicleStatus.data.exteriorStatus?.vehicleState
-        ?? widgetStatus.exteriorStatus?.vehicleState,
-      isSwapping: (statusSpecial?.swapping ?? widgetSpecial?.swapping ?? 0) != 0,
+      stateCode: exterior?.vehicleState,
+      isSwapping: swapping,
       isRepairing: (statusSpecial?.effectiveRepairing ?? widgetSpecial?.effectiveRepairing ?? 0) != 0,
-      isFotaActive: (statusSpecial?.fotaStatus ?? widgetSpecial?.fotaStatus ?? 0) != 0,
+      isFotaActive: (statusSpecial?.fotaStatus ?? widgetSpecial?.fotaStatus ?? 0) != 0 || observedOTA,
       isSVTActive: (statusSpecial?.effectiveSVT ?? widgetSpecial?.effectiveSVT ?? 0) != 0,
       stateOfCharge: statusSOC?.soc ?? widgetSOC?.soc,
       remainingRange: statusSOC?.remainingRange ?? widgetSOC?.remainingRange,

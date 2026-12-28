@@ -264,6 +264,24 @@ pub struct ActiveServiceOrderPage {
     pub items: Vec<ActiveServiceOrder>,
 }
 
+/// Typed, whitelisted order-detail evidence; amounts in CNY, not cents.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct SwapReceipt {
+    pub is_paid: Option<bool>,
+    pub is_free_swap: Option<bool>,
+    pub origin_price_cny: Option<f64>,
+    pub actual_price_cny: Option<f64>,
+    pub origin_electricity_fee_cny: Option<f64>,
+    pub origin_service_fee_cny: Option<f64>,
+    pub coupon_electricity_discount_cny: Option<f64>,
+    pub coupon_service_discount_cny: Option<f64>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub order_created_at: Option<DateTime<Utc>>,
+    pub target_battery_cap_level: Option<u32>,
+    pub battery_cap_level: Option<u32>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SwapEvent {
     pub id: String,
@@ -278,6 +296,7 @@ pub struct SwapEvent {
     pub price_currency: Option<String>,
     pub price_description: Option<String>,
     pub payment_items: Vec<SwapPaymentItem>,
+    pub receipt: Option<SwapReceipt>,
     pub exact_energy_kwh: Option<f64>,
     pub estimated_energy_kwh: Option<f64>,
     pub energy_source: String,
@@ -408,6 +427,39 @@ pub struct VehicleTripLocation {
     pub longitude: Option<f64>,
 }
 
+/// Optional upstream journey-detail fields. Raw reported values, with no unit
+/// conversion or inference; regeneration is not a mutually exclusive energy share.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct VehicleJourneyMetrics {
+    pub dri_eng_pct: Option<f64>,
+    pub adas_eng_pct: Option<f64>,
+    pub hv_ass_eng_pct: Option<f64>,
+    pub hvh_eng_pct: Option<f64>,
+    pub lv_ass_eng_pct: Option<f64>,
+    pub reg_eng_pct: Option<f64>,
+    pub start_dump_energy: Option<f64>,
+    pub end_dump_energy: Option<f64>,
+    pub start_soc: Option<f64>,
+    pub end_soc: Option<f64>,
+    pub start_remaining_range: Option<f64>,
+    pub end_remaining_range: Option<f64>,
+    pub trip_average_drive_consum: Option<f64>,
+    pub nop_duration: Option<f64>,
+    pub np_duration: Option<f64>,
+    pub nop_odometer: Option<f64>,
+    pub np_odometer: Option<f64>,
+    pub nop_mileage: Option<f64>,
+    pub np_mileage: Option<f64>,
+    pub nop_freeway_duration: Option<f64>,
+    pub nop_freeway_odometer: Option<f64>,
+    pub nop_urban_duration: Option<f64>,
+    pub nop_urban_odometer: Option<f64>,
+    pub nop_touch_trip_count: Option<f64>,
+    pub zero_hard_brake: Option<serde_json::Value>,
+    pub zero_touch: Option<serde_json::Value>,
+    pub weather_code: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct VehicleTrip {
     pub id: String,
@@ -427,6 +479,7 @@ pub struct VehicleTrip {
     pub rapid_deceleration_count: Option<u32>,
     pub rapid_swerve_count: Option<u32>,
     pub is_combined: bool,
+    pub journey_metrics: Option<VehicleJourneyMetrics>,
 }
 
 #[derive(Debug, Serialize)]

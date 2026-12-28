@@ -23,6 +23,8 @@ struct VehicleDetailView: View {
     @State private var showingDebugDiagnostics = false
     @State private var showingSendRouteSheet = false
     @State private var showingSpecialStatusDetail = false
+    @State private var otaDetailSelection: VehicleOTADetailSelection?
+    @State private var telemetryDisclosure = VehicleTelemetryDisclosureState()
 
     private var dailyPaths: [DailyVehiclePath] {
         viewModel.dailyPaths
@@ -82,21 +84,40 @@ struct VehicleDetailView: View {
                     .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
                 }
 
-                // OTA comes from the widget endpoint, independently of general
-                // vehicle status. Still display it when that endpoint is unavailable.
-                if let ota = viewModel.otaObservation,
-                   ota.status.code != 0 || viewModel.dashboard == nil {
-                    otaStatusCard(ota.status)
+                // If general dashboard status is unavailable, retain a small
+                // independent widget entry rather than a full-height OTA card.
+                if viewModel.dashboard == nil && viewModel.otaObservation != nil {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        if let entry = VehicleOTAEntryPresentation.make(
+                            dashboard: nil, observation: viewModel.otaObservation,
+                            unavailable: viewModel.otaObservationUnavailable, now: context.date
+                        ) {
+                            otaFallbackEntry(entry)
+                        }
+                    }
                 }
                 if let dashboard = viewModel.dashboard {
-                    statusHero(dashboard)
-                    if let ota = viewModel.otaObservation, ota.status.code == 0 {
-                        otaStatusCard(ota.status)
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        statusHero(dashboard, now: context.date)
                     }
                     if let activeOrder = viewModel.activeServiceOrders.first {
                         activeOrderHomeCard(activeOrder)
                     }
+                    if viewModel.isConfigured {
+                        routePlanningEntry
+                    }
                     metricsGrid(dashboard)
+                    if let details = dashboard.liveDetails {
+                        VehicleLiveDetailsCard(
+                            details: details,
+                            connected: dashboard.isConnected,
+                            modelType: viewModel.vehicleProfile?.modelType,
+                            vehicleID: dashboard.vehicleID,
+                            disclosure: telemetryDisclosure
+                        )
+                        .equatable()
+                        .id(dashboard.vehicleID)
+                    }
                     batterySection(dashboard)
                     locationSection(dashboard)
                 } else if viewModel.isConfigured && viewModel.needsBackendLogin {
@@ -264,6 +285,12 @@ struct VehicleDetailView: View {
                 isPresented: $showingSendRouteSheet,
                 viewModel: viewModel
             )
+            .equatable()
+        }
+        .sheet(item: $otaDetailSelection) { selection in
+            VehicleOTADetailSheet(viewModel: viewModel, vehicleID: selection.vehicleID)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showingSpecialStatusDetail) {
             if let dashboard = viewModel.dashboard, dashboard.hasActiveSpecialStatus {
@@ -277,18 +304,33 @@ struct VehicleDetailView: View {
         }
     }
 
-    private func statusHero(_ dashboard: VehicleDashboard) -> some View {
+    private func statusHero(_ dashboard: VehicleDashboard, now: Date) -> some View {
         let vehicleTitle = viewModel.vehicleTitle
         let vehicleColor = viewModel.vehicleColorLabel
+        let otaUnavailable = viewModel.otaObservationUnavailable
+        let confirmedInstallation = dashboard.confirmedOTAInstallation(
+            at: now, observation: viewModel.otaObservation, observationUnavailable: otaUnavailable
+        )
+        let statusLabel = dashboard.vehicleStateLabel(
+            at: now, otaObservation: viewModel.otaObservation, otaUnavailable: otaUnavailable
+        )
+        let otaEntry = VehicleOTAEntryPresentation.make(
+            dashboard: dashboard, observation: viewModel.otaObservation,
+            unavailable: otaUnavailable, now: now
+        )
+        let isDriving = dashboard.isDriving && confirmedInstallation == nil
         let isActiveState = dashboard.hasActiveSpecialStatus
-            || dashboard.isDriving
+            || confirmedInstallation != nil
+            || isDriving
             || dashboard.chargeStateCode == 1
         let statusDotColor: Color = {
             if let special = dashboard.primarySpecialStatus {
                 return specialStatusColor(special)
             }
+            if confirmedInstallation != nil { return AppPalette.violet }
+            if dashboard.stateCode == 4 { return AppPalette.amber }
             if dashboard.chargeStateCode == 1 { return AppPalette.green }
-            if dashboard.isDriving { return AppPalette.blue }
+            if isDriving { return AppPalette.blue }
             return dashboard.isConnected ? AppPalette.green : .secondary
         }()
         let canToggleLock = viewModel.isVehicleControlConfigured
@@ -301,14 +343,16 @@ struct VehicleDetailView: View {
                     Text(vehicleTitle)
                         .font(.system(size: 30, weight: .semibold, design: .rounded))
                     HStack(spacing: 6) {
-                        if dashboard.hasActiveSpecialStatus {
+                        if let otaEntry, otaEntry.placement == .primary {
+                            otaStatusChip(otaEntry, tint: statusDotColor, pulsing: true)
+                        } else if dashboard.hasActiveSpecialStatus {
                             Button {
                                 quickControlHapticCount += 1
                                 showingSpecialStatusDetail = true
                             } label: {
                                 HStack(spacing: 5) {
                                     LivePulseDot(color: statusDotColor, size: 7, isPulsing: true)
-                                    Text(vehicleStateLabel(dashboard))
+                                    Text(statusLabel)
                                         .fontWeight(.semibold)
                                         .foregroundStyle(statusDotColor)
                                     Image(systemName: "chevron.right")
@@ -320,10 +364,10 @@ struct VehicleDetailView: View {
                                 .background(statusDotColor.opacity(0.12), in: Capsule())
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
-                            .accessibilityLabel("\(vehicleStateLabel(dashboard))，查看详情")
+                            .accessibilityLabel("\(statusLabel)，查看详情")
                         } else {
                             LivePulseDot(color: statusDotColor, size: 7, isPulsing: isActiveState)
-                            Text(vehicleStateLabel(dashboard))
+                            Text(statusLabel)
                                 .fontWeight(isActiveState ? .semibold : .regular)
                                 .foregroundStyle(isActiveState ? statusDotColor : .secondary)
                         }
@@ -333,6 +377,10 @@ struct VehicleDetailView: View {
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    if let otaEntry, otaEntry.placement == .secondary {
+                        otaStatusChip(otaEntry, tint: otaEntry.stale ? AppPalette.amber : AppPalette.violet,
+                                      pulsing: false)
+                    }
                 }
                 Spacer()
                 Button {
@@ -371,12 +419,13 @@ struct VehicleDetailView: View {
             VehicleHeroArtwork(
                 imageData: viewModel.vehicleImageData,
                 fallbackAssetName: viewModel.vehicleProfile?.bundledArtworkAssetName,
-                isDriving: dashboard.isDriving,
+                isDriving: isDriving,
                 isSceneActive: scenePhase == .active
             )
-                .padding(.horizontal, dashboard.isDriving ? 0 : 4)
-                .padding(.top, dashboard.isDriving ? 8 : 20)
-                .padding(.bottom, dashboard.isDriving ? -10 : 16)
+                .equatable()
+                .padding(.horizontal, isDriving ? 0 : 4)
+                .padding(.top, isDriving ? 8 : 20)
+                .padding(.bottom, isDriving ? -10 : 16)
                 .contentShape(Rectangle())
                 .onTapGesture(count: 5) {
                     showingDebugDiagnostics = true
@@ -385,7 +434,7 @@ struct VehicleDetailView: View {
                     heroAccessibilityLabel(
                         vehicleTitle: vehicleTitle,
                         vehicleColor: vehicleColor,
-                        isDriving: dashboard.isDriving
+                        isDriving: isDriving
                     )
                 )
                 .accessibilityHint("连续点击五次打开诊断页面")
@@ -419,13 +468,67 @@ struct VehicleDetailView: View {
             }
             .zIndex(1)
         }
-        .background(heroCardBackground(isDriving: dashboard.isDriving, statusDotColor: statusDotColor))
+        .background(heroCardBackground(isDriving: isDriving, statusDotColor: statusDotColor))
         .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 30, style: .continuous)
                 .strokeBorder(AppPalette.hairline, lineWidth: 1)
         }
         .shadow(color: AppPalette.cardShadow, radius: 12, x: 0, y: 5)
+    }
+
+    private func openOTAEntry(_ entry: VehicleOTAEntryPresentation) {
+        quickControlHapticCount += 1
+        otaDetailSelection = VehicleOTADetailSelection(vehicleID: entry.vehicleID)
+    }
+
+    private func otaStatusChip(_ entry: VehicleOTAEntryPresentation, tint: Color, pulsing: Bool) -> some View {
+        Button {
+            openOTAEntry(entry)
+        } label: {
+            HStack(spacing: 5) {
+                if pulsing {
+                    LivePulseDot(color: tint, size: 7, isPulsing: true)
+                } else {
+                    Image(systemName: entry.stale ? "clock.badge.exclamationmark" : "arrow.down.circle.fill")
+                        .font(.caption)
+                }
+                Text(entry.title)
+                    .fontWeight(.semibold)
+                    .lineLimit(2)
+                if let progress = entry.progressLabel {
+                    Text(progress)
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(entry.stale ? AppPalette.amber : tint)
+                        .fixedSize()
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(tint.opacity(0.75))
+            }
+            .font(.caption)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(tint.opacity(0.12), in: Capsule())
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
+        .accessibilityIdentifier("vehicle.ota.entry")
+        .accessibilityLabel([entry.title, entry.progressLabel, "查看升级详情"].compactMap { $0 }.joined(separator: "，"))
+    }
+
+    private func otaFallbackEntry(_ entry: VehicleOTAEntryPresentation) -> some View {
+        HStack(spacing: 10) {
+            Text("系统更新")
+                .font(.subheadline.weight(.semibold))
+            Spacer(minLength: 8)
+            otaStatusChip(entry, tint: entry.stale ? AppPalette.amber : AppPalette.violet,
+                          pulsing: false)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 14))
     }
 
     @ViewBuilder
@@ -463,15 +566,465 @@ struct VehicleDetailView: View {
         }
     }
 
-    /// Independent OTA card: do not conflate download progress with installed
-    /// firmware or the legacy special-status vehicle-control interlock.
-    private func otaStatusCard(_ ota: VehicleOTAStatus) -> some View {
+}
+
+/// The parent owns the reference but does not observe it. Retain expansion
+/// when a lazy stack evicts the card, without publishing to the entire page.
+final class VehicleTelemetryDisclosureState: ObservableObject {
+    @Published private(set) var expandedVehicleID: String?
+
+    func isExpanded(for vehicleID: String) -> Bool { expandedVehicleID == vehicleID }
+
+    func toggle(for vehicleID: String) {
+        expandedVehicleID = isExpanded(for: vehicleID) ? nil : vehicleID
+    }
+}
+
+/// A separate render boundary: parent publishes refresh/OTA/history updates frequently.
+/// Expansion state must not invalidate the parent vehicle page (including MapKit).
+struct VehicleLiveDetailsCard: View, Equatable {
+    let details: VehicleLiveDetails
+    let connected: Bool
+    let modelType: String?
+    let vehicleID: String
+    @ObservedObject var disclosure: VehicleTelemetryDisclosureState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var showingLiveDetails: Bool { disclosure.isExpanded(for: vehicleID) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.details == rhs.details && lhs.connected == rhs.connected
+            && lhs.modelType == rhs.modelType && lhs.vehicleID == rhs.vehicleID
+            && lhs.disclosure === rhs.disclosure
+    }
+
+    var body: some View {
+        let tyre = details.groups["tyre_status"]
+        let hvac = details.groups["hvac_status"]
+        let pressures = VehicleLiveDetails.wheels.compactMap { tyre?.tyrePressure($0) }
+        return LazyVStack(alignment: .leading, spacing: 14) {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { disclosure.toggle(for: vehicleID) }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "gauge.with.dots.needle.50percent")
+                        .font(.title2)
+                        .foregroundStyle(AppPalette.blue)
+                        .frame(width: 42, height: 42)
+                        .background(AppPalette.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("车辆详情").font(.headline).foregroundStyle(.primary)
+                        Text("按车辆上报显示 · 不发送控制指令")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: showingLiveDetails ? "chevron.up" : "chevron.down")
+                        .font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("vehicle.liveDetails.toggle")
+            if !showingLiveDetails && (!pressures.isEmpty || hvac?.flags["air_conditioner_on"] != nil) {
+                HStack(alignment: .top, spacing: 20) {
+                    if let tyre, let low = pressures.min(), let high = pressures.max() {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("胎压").font(.caption).foregroundStyle(.secondary)
+                            Text(low == high ? String(format: "%.1f bar", low)
+                                 : String(format: "%.1f–%.1f bar", low, high))
+                                .font(.headline).monospacedDigit()
+                            Text(pressures.count == 4 ? "四轮" : "\(pressures.count)/4 轮已上报")
+                                .font(.caption2).foregroundStyle(.secondary)
+                            VehicleTelemetryFreshnessText(group: tyre)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if let hvac, let ac = hvac.flags["air_conditioner_on"] {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("空调").font(.caption).foregroundStyle(.secondary)
+                            Text(ac ? "开启" : "关闭").font(.headline)
+                            VehicleTelemetryFreshnessText(group: hvac)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            if !connected {
+                Label("车辆未连接，以下为上次上报数据", systemImage: "clock")
+                    .font(.caption).foregroundStyle(Color.orange)
+            }
+            if showingLiveDetails {
+                Divider()
+                if let tyre {
+                    liveGroupHeading("轮胎", group: tyre)
+                    LazyVGrid(columns: liveColumns, spacing: 8) {
+                        ForEach(Array(VehicleLiveDetails.wheels.enumerated()), id: \.element) { index, key in
+                            let pressure = tyre.tyrePressure(key)
+                            let temperature = tyre.tyreTemperature(key)
+                            let alarm = tyre.code(key + "_wheel_press_alarm") == 1 || tyre.code(key + "_wheel_temp_alarm") == 1
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(["左前", "右前", "左后", "右后"][index]).font(.caption)
+                                    Spacer(minLength: 4)
+                                    if alarm {
+                                        Label("告警", systemImage: "exclamationmark.triangle.fill")
+                                            .foregroundStyle(Color.orange).font(.caption2)
+                                    }
+                                }
+                                Text(pressure.map { String(format: "%.1f bar", $0) } ?? "—")
+                                    .font(.headline).monospacedDigit()
+                                Text(temperature.map { String(format: "%.0f°C", $0) } ?? "温度未上报")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .padding(12)
+                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                        }
+                    }
+                }
+                let door = details.groups["door_status"]
+                let window = details.groups["window_status"]
+                if door != nil || window != nil {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("车门、车窗与后视镜").font(.subheadline.weight(.semibold))
+                        if let door {
+                            VehicleTelemetryFreshnessText(group: door, prefix: "车门 · ")
+                        }
+                        if let window {
+                            VehicleTelemetryFreshnessText(group: window, prefix: "车窗 · ")
+                        }
+                    }
+                    .padding(.top, 8)
+                    liveAccessGrid(door: door, window: window)
+                    if let door {
+                        liveStateGrid(door, fields: [
+                            ("engine_hood_ajar_status", "前舱盖", "car.side"),
+                            ("tailgate_ajar_status", "尾门", "car.rear"),
+                            ("second_charge_port_ajar_status", "第二充电口", "ev.plug.dc")
+                        ], style: .door)
+                    }
+                    if let window {
+                        liveStateGrid(window, fields: [
+                            ("sun_roof_posn", "天窗", "sun.max"),
+                            ("mirr_frnt_le_sts", "左后视镜", "rectangle.lefthalf.inset.filled"),
+                            ("mirr_frnt_ri_sts", "右后视镜", "rectangle.righthalf.inset.filled")
+                        ], style: .raw)
+                    }
+                }
+                if let hvac, let ac = hvac.flags["air_conditioner_on"] {
+                    HStack(spacing: 8) {
+                        Image(systemName: "fan.fill")
+                            .foregroundStyle(ac ? AppPalette.blue : .secondary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("空调").font(.subheadline.weight(.semibold))
+                            VehicleTelemetryFreshnessText(group: hvac)
+                        }
+                        Spacer()
+                        liveStatusBadge(ac ? "开启" : "关闭", tint: ac ? AppPalette.blue : .secondary)
+                    }
+                    .padding(10)
+                    .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                }
+                if let heating = details.groups["heating_status"] {
+                    liveGroupHeading("加热与通风", group: heating)
+                    liveStateGrid(heating, fields: [
+                        ("btry_warm_up_sts", "电池加热", "battery.75percent"),
+                        ("hv_batt_pre_sts", "电池预热", "thermometer.sun"),
+                        ("steer_wheel_heat_sts", "方向盘加热", "steeringwheel")
+                    ], style: .binary)
+                    liveSeatGrid(heating, modelType: modelType)
+                }
+                if let modes = details.groups["offcar_mode_status"] {
+                    liveGroupHeading("驻车模式", group: modes)
+                    liveStateGrid(modes, fields: [
+                        ("defender_mode", "守卫模式", "shield.lefthalf.filled"),
+                        ("camping_mode", "露营模式", "tent"),
+                        ("pet_mode", "宠物模式", "pawprint.fill"),
+                        ("power_hold_mode", "保持供电", "bolt.circle")
+                    ], style: .binary)
+                }
+                if let soc = details.groups["soc_status"] {
+                    let fields = [("v2l_status", "对外放电", "powerplug"), ("charger_type", "充电设备", "ev.charger")]
+                    if fields.contains(where: { soc.code($0.0) != nil }) {
+                        liveGroupHeading("充放电附加数据", group: soc)
+                        liveStateGrid(soc, fields: fields, style: .raw)
+                    }
+                }
+                if let connection = details.groups["connection_status"] {
+                    let keys = ["adc_connected", "cdc_connected"].filter { connection.flags[$0] != nil }
+                    if !keys.isEmpty {
+                        liveGroupHeading("连接诊断", group: connection)
+                        LazyVGrid(columns: liveColumns, spacing: 8) {
+                            ForEach(keys, id: \.self) { key in
+                                let value = connection.flags[key] == true
+                                liveStatusTile(key == "adc_connected" ? "ADC" : "CDC", icon: "antenna.radiowaves.left.and.right",
+                                               status: value ? "已连接" : "未连接", tint: value ? AppPalette.green : .secondary)
+                            }
+                        }
+                    }
+                }
+                Text("开关按车辆上报显示；其他状态保留原码，“—”代表尚未上报。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Shadow only the card's shape, not its entire expanded, tall subtree.
+        // The original card style shadows the composite of every nested label/icon.
+        .background {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(AppPalette.surface)
+                .shadow(color: AppPalette.cardShadow, radius: 10, x: 0, y: 4)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(AppPalette.hairline, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func liveGroupHeading(_ label: String, group: VehicleLiveDetails.Group) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(label).font(.subheadline.weight(.semibold))
+                Spacer(minLength: 4)
+                VehicleTelemetryFreshnessText(group: group)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label).font(.subheadline.weight(.semibold))
+                VehicleTelemetryFreshnessText(group: group)
+            }
+        }
+        .padding(.top, 8)
+    }
+
+    private var liveColumns: [GridItem] {
+        [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+    }
+
+    private enum LiveStateStyle {
+        case binary, door, raw
+    }
+
+    private func liveStateGrid(_ group: VehicleLiveDetails.Group,
+                               fields: [(String, String, String)], style: LiveStateStyle) -> some View {
+        let available = fields.filter { group.numbers[$0.0] != nil }
+        return LazyVGrid(columns: liveColumns, spacing: 8) {
+            ForEach(available, id: \.0) { field in
+                let value = group.numbers[field.0]
+                let code = group.code(field.0)
+                let status: String = {
+                    switch style {
+                    case .binary: return VehicleLiveDetails.Group.switchLabel(value)
+                    case .door: return VehicleLiveDetails.Group.doorLabel(code)
+                    case .raw: return code.map { "状态码 \($0)" } ?? value.map { "状态码 \($0)" } ?? "—"
+                    }
+                }()
+                let tint: Color = {
+                    switch style {
+                    case .binary: return value == 1 ? AppPalette.green : value == 0 ? .secondary : AppPalette.amber
+                    case .door: return code == 0 ? AppPalette.amber : .secondary
+                    case .raw: return .secondary
+                    }
+                }()
+                liveStatusTile(field.1, icon: field.2, status: status, tint: tint)
+            }
+        }
+    }
+
+    private func liveAccessGrid(door: VehicleLiveDetails.Group?, window: VehicleLiveDetails.Group?) -> some View {
+        LazyVGrid(columns: liveColumns, spacing: 8) {
+            ForEach(Array(VehicleLiveDetails.wheels.enumerated()), id: \.element) { index, key in
+                let doorValue = door?.code("door_ajar_" + key + "_status")
+                let windowValue = window?.code("win_" + key + "_posn")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(["左前", "右前", "左后", "右后"][index])
+                        .font(.caption.weight(.semibold))
+                    if door != nil {
+                        HStack(spacing: 5) {
+                            Label("车门", systemImage: "door.left.hand.closed")
+                                .font(.caption2).foregroundStyle(.secondary)
+                            Spacer(minLength: 2)
+                            liveStatusBadge(VehicleLiveDetails.Group.doorLabel(doorValue),
+                                            tint: doorValue == 0 ? AppPalette.amber : .secondary)
+                        }
+                    }
+                    if window != nil {
+                        HStack(spacing: 5) {
+                            Label("车窗", systemImage: "rectangle")
+                                .font(.caption2).foregroundStyle(.secondary)
+                            Spacer(minLength: 2)
+                            liveStatusBadge(VehicleLiveDetails.Group.windowLabel(windowValue),
+                                            tint: windowValue.map { (2...100).contains($0) } == true ? AppPalette.amber : .secondary)
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    private func liveStatusTile(_ title: String, icon: String, status: String, tint: Color) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(tint)
+                .frame(width: 22)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                liveStatusBadge(status, tint: tint)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func liveStatusBadge(_ label: String, tint: Color) -> some View {
+        Text(label)
+            .font(.caption2.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.10), in: Capsule())
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func liveSeatGrid(_ group: VehicleLiveDetails.Group, modelType: String?) -> some View {
+        let seats = [[("frnt_le", "左前"), ("frnt_ri", "右前")],
+                     [("re_le", "左后"), ("re_ri", "右后")]]
+            + (group.showsThirdRowSeats(modelType: modelType) ? [[("thrd_le", "第三排左"), ("thrd_ri", "第三排右")]] : [])
+        let rows = seats.filter { row in
+            row.contains {
+                group.numbers["seat_heat_" + $0.0 + "_sts"] != nil ||
+                group.numbers["seat_vent_" + $0.0 + "_sts"] != nil
+            }
+        }
+        return Group {
+            if !rows.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "steeringwheel")
+                    Text("车厢座椅")
+                    Spacer()
+                    Text("车头方向 ↑")
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.top, 3)
+                LazyVGrid(columns: liveColumns, spacing: 8) {
+                    ForEach(rows.flatMap { $0 }, id: \.0) { seat in
+                        let heat = group.numbers["seat_heat_" + seat.0 + "_sts"]
+                        let vent = group.numbers["seat_vent_" + seat.0 + "_sts"]
+                        if heat == nil && vent == nil {
+                            // Keep passenger-side position if the driver's side has no report.
+                            Color.clear.frame(minHeight: 77).accessibilityHidden(true)
+                        } else {
+                            VStack(alignment: .leading, spacing: 7) {
+                                Label(seat.1, systemImage: "carseat.left.fill")
+                                    .font(.caption.weight(.semibold)).foregroundStyle(.primary)
+                                if let heat { liveSeatSwitch("加热", icon: "heat.waves", value: heat, tint: AppPalette.amber) }
+                                if let vent { liveSeatSwitch("通风", icon: "fan.fill", value: vent, tint: AppPalette.blue) }
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, minHeight: 77, alignment: .topLeading)
+                            .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func liveSeatSwitch(_ title: String, icon: String, value: Double, tint: Color) -> some View {
+        HStack(spacing: 5) {
+            Label(title, systemImage: icon)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(value == 1 ? tint : .secondary)
+            Spacer(minLength: 2)
+            liveStatusBadge(VehicleLiveDetails.Group.switchLabel(value),
+                            tint: value == 1 ? tint : value == 0 ? .secondary : AppPalette.amber)
+        }
+    }
+
+}
+
+/// Text-only clock. Update precisely at semantic freshness boundaries, not on
+/// every dashboard event (and never put a Date() tick on the whole card).
+private struct VehicleTelemetryFreshnessText: View {
+    let group: VehicleLiveDetails.Group
+    var prefix: String = ""
+
+    var body: some View {
+        TimelineView(.explicit(group.freshnessUpdateDates(from: Date()))) { _ in
+            Text(prefix + group.freshness(at: Date()))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct VehicleOTADetailSelection: Identifiable {
+    let vehicleID: String
+    var id: String { vehicleID }
+}
+
+private struct VehicleOTADetailSheet: View {
+    @ObservedObject var viewModel: VehicleViewModel
+    let vehicleID: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if let evidence = VehicleOTAEntryPresentation.evidence(
+                    dashboard: viewModel.dashboard, observation: viewModel.otaObservation,
+                    unavailable: viewModel.otaObservationUnavailable
+                ), evidence.vehicleID == vehicleID {
+                    VStack(alignment: .leading, spacing: 12) {
+                        otaStatusCard(evidence.status, unavailable: evidence.unavailable)
+                        if let dashboard = viewModel.dashboard, dashboard.vehicleID == vehicleID,
+                           dashboard.isFotaActive, let countdown = dashboard.fotaPreparingCountdownSeconds,
+                           countdown > 0 {
+                            Label("准备阶段上报倒计时：\(countdown) 秒", systemImage: "clock")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .accessibilityElement(children: .combine)
+                        }
+                    }
+                    .padding(16)
+                } else {
+                    ContentUnavailableView("暂无升级数据", systemImage: "arrow.down.circle",
+                                           description: Text("尚未收到该车辆的升级上报，之后可重新查看。"))
+                        .padding(.top, 24)
+                }
+            }
+            .background(AppPalette.canvas.ignoresSafeArea())
+            .navigationTitle("系统升级")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    /// Do not conflate download or install percentages with installed
+    /// firmware or vehicle-control interlocks.
+    private func otaStatusCard(_ ota: VehicleOTAStatus, unavailable: Bool) -> some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
-            let stale = ota.isStale(at: context.date) || viewModel.otaObservationUnavailable
+            let stale = ota.isStale(at: context.date) || unavailable
             let tint = stale ? AppPalette.amber : AppPalette.violet
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: "arrow.down.circle.fill")
+                    Image(systemName: ota.isObservedInstallationPhase ? "gearshape.2.fill" : "arrow.down.circle.fill")
                         .font(.title2.weight(.semibold))
                         .foregroundStyle(tint)
                         .frame(width: 42, height: 42)
@@ -513,23 +1066,37 @@ struct VehicleDetailView: View {
                 }
 
                 if ota.code != 0 {
-                    if let value = ota.downloadPercent {
-                        otaProgressRow("下载进度", percent: value, tint: tint)
-                    }
-                    if let value = ota.installPercent {
+                    if let value = ota.displayedInstallationPercent {
                         otaProgressRow("安装进度", percent: value, tint: tint)
+                    }
+                    if !ota.isObservedInstallationPhase, let value = ota.downloadPercent {
+                        otaProgressRow("下载进度", percent: value, tint: tint)
                     }
                     if let value = ota.upgradePercent {
                         otaProgressRow("升级进度", percent: value, tint: tint)
                     }
-                    if ota.downloadPercent == nil && ota.installPercent == nil && ota.upgradePercent == nil {
-                        Text("接口尚未上报进度")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                    if let duration = ota.estimatedInstallationDurationLabel {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Label("预计总耗时", systemImage: "clock")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer(minLength: 0)
+                                Text(duration)
+                                    .font(.title3.weight(.semibold).monospacedDigit())
+                            }
+                            Text("车辆上报的预计总时长，非实时剩余时间。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .foregroundStyle(tint)
+                        .padding(12)
+                        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                        .accessibilityElement(children: .combine)
                     }
-                    if ota.code == 7 {
-                        Text("版本已出现在接口中，不代表已经安装。")
-                            .font(.caption)
+                    if ota.displayedInstallationPercent == nil && ota.upgradePercent == nil
+                        && (ota.isObservedInstallationPhase || ota.downloadPercent == nil) {
+                        Text(ota.isObservedInstallationPhase ? "接口尚未上报安装进度" : "接口尚未上报进度")
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -563,11 +1130,12 @@ struct VehicleDetailView: View {
     }
 
     private func otaProgressRow(_ label: String, percent: Double, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let labelPercent = VehicleOTAStatus.progressLabelPercent(percent)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(label).font(.subheadline.weight(.medium))
                 Spacer()
-                Text(percent, format: .number.precision(.fractionLength(0...1)))
+                Text(labelPercent, format: .number.precision(.fractionLength(0...1)))
                     .font(.title3.monospacedDigit().weight(.semibold))
                 + Text("%").font(.subheadline.weight(.semibold))
             }
@@ -575,11 +1143,14 @@ struct VehicleDetailView: View {
                 .progressViewStyle(.linear)
                 .tint(tint)
                 .accessibilityLabel(label)
-                .accessibilityValue("\(percent.formatted(.number.precision(.fractionLength(0...1))))%")
+                .accessibilityValue("\(labelPercent.formatted(.number.precision(.fractionLength(0...1))))%")
         }
         .foregroundStyle(tint)
     }
 
+}
+
+extension VehicleDetailView {
     private func specialStatusColor(_ kind: VehicleDashboard.SpecialStatusKind) -> Color {
         switch kind {
         case .svt: return AppPalette.red
@@ -1150,26 +1721,47 @@ struct VehicleDetailView: View {
         .accessibilityHint(canControlClimate ? "轻点打开空调控制，长按直接开启 22 度空调" : "")
     }
 
+    /// Opening this entry only shows the planner. Sending still requires the
+    /// separate bottom action and the existing upstream confirmation flow.
+    private var routePlanningEntry: some View {
+        Button {
+            quickControlHapticCount += 1
+            showingSendRouteSheet = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(AppPalette.blue)
+                    .frame(width: 46, height: 46)
+                    .background(AppPalette.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("路线规划")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Text("选目的地 · 预估耗电 · 发到车机")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AppPalette.blue)
+            }
+            .nioCard(cornerRadius: 22, padding: 16)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.98))
+        .accessibilityIdentifier("vehicle.routePlanner.open")
+        .accessibilityHint("先打开预览，不会立即发送到车机")
+    }
+
     private func locationSection(_ dashboard: VehicleDashboard) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("车辆位置", systemImage: "location.fill")
                     .font(.headline)
                 Spacer()
-                if viewModel.isConfigured {
-                    Button {
-                        quickControlHapticCount += 1
-                        showingSendRouteSheet = true
-                    } label: {
-                        Label("发目的地到车机", systemImage: "paperplane.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(AppPalette.blue)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(AppPalette.blue.opacity(0.11), in: Capsule())
-                    }
-                    .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
-                }
                 if let coordinate = currentCoordinate {
                     Button("地图打开") { openInMaps(coordinate) }
                         .font(.subheadline.weight(.semibold))
@@ -1183,6 +1775,7 @@ struct VehicleDetailView: View {
                     currentCoordinate: coordinate,
                     key: "current-\(coordinate.latitude)-\(coordinate.longitude)"
                 )
+                .equatable()
                 .frame(height: 210)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
@@ -1605,6 +2198,7 @@ struct VehicleDetailView: View {
                         currentCoordinate: Calendar.current.isDateInToday(path.day) ? currentCoordinate : nil,
                         key: path.day.description
                     )
+                    .equatable()
                     .frame(height: 224)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .overlay(alignment: .topLeading) {
@@ -1754,22 +2348,6 @@ struct VehicleDetailView: View {
         "\(formatDate(date)) \(formatTime(date))"
     }
 
-
-    private func vehicleStateLabel(_ dashboard: VehicleDashboard) -> String {
-        if let special = dashboard.primarySpecialStatus {
-            if special == .fota && dashboard.fotaPreparingCountdownSeconds != nil {
-                return "准备系统升级"
-            }
-            return specialStatusShortLabel(special)
-        }
-        switch dashboard.stateCode {
-        case 1: return "行驶中"
-        case 2: return "已驻车"
-        case 3: return "充电中"
-        case 4: return "换电中"
-        default: return dashboard.isConnected ? "车辆在线" : "车辆离线"
-        }
-    }
 
     private func heroAccessibilityLabel(
         vehicleTitle: String,
@@ -2042,7 +2620,7 @@ private struct AnimatedGIFView: UIViewRepresentable {
     }
 }
 
-private struct VehicleHeroArtwork: View {
+private struct VehicleHeroArtwork: View, Equatable {
     let imageData: Data?
     let fallbackAssetName: String?
     let isDriving: Bool
@@ -2050,6 +2628,13 @@ private struct VehicleHeroArtwork: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.imageData == rhs.imageData
+            && lhs.fallbackAssetName == rhs.fallbackAssetName
+            && lhs.isDriving == rhs.isDriving
+            && lhs.isSceneActive == rhs.isSceneActive
+    }
 
     // Frame the car and its original ground shadow, excluding the large
     // transparent margins of the official 1080 × 675 asset.

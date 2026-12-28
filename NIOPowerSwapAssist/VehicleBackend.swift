@@ -48,7 +48,11 @@ struct VehicleOTAStatus: Codable, Equatable, Sendable {
     let previousVersion: String?
     let downloadPercent: Double?
     let installPercent: Double?
+    /// Raw wire flash_progress, measured per mille (0...1000), not percent.
+    let flashProgress: Double?
     let upgradePercent: Double?
+    /// Estimated total installation duration, in seconds (not time remaining).
+    let totalFlashDurationSeconds: Int64?
     let sampleTime: Int64?
 
     enum CodingKeys: String, CodingKey {
@@ -57,7 +61,9 @@ struct VehicleOTAStatus: Codable, Equatable, Sendable {
         case previousVersion = "last_version"
         case downloadPercent = "download_percent"
         case installPercent = "install_percent"
+        case flashProgress = "flash_progress"
         case upgradePercent = "upgrade_percent"
+        case totalFlashDurationSeconds = "total_flash_duration"
         case sampleTime = "sample_time"
     }
 
@@ -68,17 +74,21 @@ struct VehicleOTAStatus: Codable, Equatable, Sendable {
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
-        func percent(_ k: CodingKeys) -> Double? {
+        func progressValue(_ k: CodingKeys, maximum: Double = 100) -> Double? {
             let value = (try? c.decode(Double.self, forKey: k)) ?? string(k).flatMap(Double.init)
-            guard let value, value.isFinite, (0...100).contains(value) else { return nil }
+            guard let value, value.isFinite, (0...maximum).contains(value) else { return nil }
             return value
         }
         code = (try? c.decode(Int.self, forKey: .code)) ?? string(.code).flatMap(Int.init)
         reportedVersion = string(.reportedVersion)
         previousVersion = string(.previousVersion)
-        downloadPercent = percent(.downloadPercent)
-        installPercent = percent(.installPercent)
-        upgradePercent = percent(.upgradePercent)
+        downloadPercent = progressValue(.downloadPercent)
+        installPercent = progressValue(.installPercent)
+        flashProgress = progressValue(.flashProgress, maximum: 1000)
+        upgradePercent = progressValue(.upgradePercent)
+        let duration = (try? c.decode(Int64.self, forKey: .totalFlashDurationSeconds))
+            ?? string(.totalFlashDurationSeconds).flatMap(Int64.init)
+        totalFlashDurationSeconds = duration.flatMap { $0 > 0 ? $0 : nil }
         sampleTime = (try? c.decode(Int64.self, forKey: .sampleTime)) ?? string(.sampleTime).flatMap(Int64.init)
     }
 
@@ -91,21 +101,55 @@ struct VehicleOTAStatus: Codable, Equatable, Sendable {
     var hasData: Bool {
         code != nil || reportedVersion != nil || previousVersion != nil
             || downloadPercent != nil || installPercent != nil || upgradePercent != nil
+            || totalFlashDurationSeconds != nil || flashProgress != nil
     }
 
     var statusTitle: String {
-        // Only code 7 + download_percent is confirmed by observed vehicle data.
-        // Other codes are shown unclassified unless the payload supplies progress.
+        // Code 7 + download_percent is a confirmed download state.
+        // Code 3 + duration appeared with upgrade_preparing=1; code 4
+        // followed with upgrade_preparing=0 and flash_progress present.
+        // Neither is proof of successful installation. Other codes are unclassified.
         if code == 7, let downloadPercent {
             return downloadPercent < 100 ? "正在下载升级包" : "下载完成 · 等待后续状态"
         }
-        if let installPercent, code != 0 {
+        if code == 4, isObservedInstallationPhase {
+            return displayedInstallationPercent == 100 ? "安装进度已达100%" : "正在安装升级"
+        }
+        if let installPercent = displayedInstallationPercent, code != 0 {
             return installPercent < 100 ? "安装进度" : "安装进度已达100%"
         }
+        if code == 3, isObservedInstallationPhase { return "安装准备中" }
         if upgradePercent != nil, code != 0 { return "升级进度" }
         if code == 0 { return "暂无升级进度上报" }
         if code != nil { return "系统升级状态" }
         return "软件版本"
+    }
+
+    var isObservedInstallationPhase: Bool {
+        (code == 3 || code == 4)
+            && (totalFlashDurationSeconds != nil || displayedInstallationPercent != nil)
+    }
+
+    /// Actual vehicle evidence: flash_progress=90 was 9% in the official app.
+    /// Keep the original thousandths value for Codable/cache round trips.
+    var displayedInstallationPercent: Double? {
+        code == 4 ? (flashProgress.map { $0 / 10 } ?? installPercent) : installPercent
+    }
+
+    /// Do not round an unfinished percentage to a displayed 100%.
+    static func progressLabelPercent(_ percent: Double) -> Double {
+        percent < 100 && percent > 99.9 ? 99.9 : percent
+    }
+
+    /// Only the observed installation-phase payload supports this interpretation.
+    var estimatedInstallationDurationLabel: String? {
+        guard isObservedInstallationPhase, let seconds = totalFlashDurationSeconds else { return nil }
+        let hours = seconds / 3600
+        let minutes = (seconds % 3600) / 60
+        let remainder = seconds % 60
+        if hours > 0 { return "\(hours) 小时 \(minutes) 分 \(remainder) 秒" }
+        if minutes > 0 { return "\(minutes) 分 \(remainder) 秒" }
+        return "\(remainder) 秒"
     }
 
     func isStale(at now: Date) -> Bool {
@@ -125,6 +169,94 @@ struct VehicleOTAObservation: Equatable, Sendable {
     let status: VehicleOTAStatus
 }
 
+/// Presentation only: never infer control interlocks or replace a confirmed
+/// swap/repair/SVT with widget progress. The independent widget observation
+/// remains available as a secondary entry, even after its sample goes stale.
+struct VehicleOTAEntryPresentation: Equatable, Sendable {
+    enum Placement: Equatable, Sendable {
+        case primary, secondary, fallback
+    }
+
+    struct Evidence: Equatable, Sendable {
+        let vehicleID: String
+        let status: VehicleOTAStatus
+        let unavailable: Bool
+
+        func isStale(at now: Date) -> Bool { unavailable || status.isStale(at: now) }
+    }
+
+    let placement: Placement
+    let evidence: Evidence
+    let title: String
+    let progressPercent: Double?
+    let stale: Bool
+
+    var progressLabel: String? {
+        progressPercent.map {
+            let value = VehicleOTAStatus.progressLabelPercent($0)
+                .formatted(.number.precision(.fractionLength(0...1)))
+            return (stale && placement == .primary ? "上次 " : "") + value + "%"
+        }
+    }
+
+    var vehicleID: String { evidence.vehicleID }
+
+    static func evidence(dashboard: VehicleDashboard?, observation: VehicleOTAObservation?,
+                         unavailable: Bool) -> Evidence? {
+        if let observation, observation.status.hasData,
+           dashboard == nil || dashboard?.vehicleID == observation.vehicleID {
+            return Evidence(vehicleID: observation.vehicleID, status: observation.status, unavailable: unavailable)
+        }
+        if let dashboard, let status = dashboard.otaStatus, status.hasData {
+            // With no matching independent observation, label the cached
+            // dashboard payload as the last report, never as a fresh sample.
+            return Evidence(vehicleID: dashboard.vehicleID, status: status, unavailable: true)
+        }
+        return nil
+    }
+
+    static func make(dashboard: VehicleDashboard?, observation: VehicleOTAObservation?,
+                     unavailable: Bool, now: Date) -> Self? {
+        guard let evidence = evidence(dashboard: dashboard, observation: observation, unavailable: unavailable) else {
+            // A raw legacy FOTA flag without widget evidence still opens the old
+            // special-state detail; this result governs only the OTA widget entry.
+            return nil
+        }
+        let status = evidence.status
+        let stale = evidence.isStale(at: now)
+        let progress: Double? = {
+            guard status.code != 0 else { return nil }
+            if status.isObservedInstallationPhase { return status.displayedInstallationPercent ?? status.upgradePercent }
+            if status.code == 7 { return status.downloadPercent }
+            return status.displayedInstallationPercent ?? status.upgradePercent ?? status.downloadPercent
+        }()
+        let activeEvidence = status.code.map { $0 != 0 }
+            ?? (progress != nil || status.totalFlashDurationSeconds != nil)
+
+        if let dashboard {
+            let confirmed = dashboard.confirmedOTAInstallation(at: now, observation: observation,
+                                                               observationUnavailable: unavailable)
+            let primary = dashboard.primarySpecialStatus == .fota
+                || (dashboard.primarySpecialStatus == nil && confirmed != nil)
+            if primary {
+                return Self(placement: .primary, evidence: evidence,
+                            title: dashboard.vehicleStateLabel(at: now, otaObservation: observation,
+                                                                otaUnavailable: unavailable),
+                            progressPercent: progress, stale: stale)
+            }
+            guard activeEvidence else { return nil }
+            // Preserve the real vehicle state as the primary label; a download
+            // while parked and stale/parallel observations remain discoverable.
+            return Self(placement: .secondary, evidence: evidence,
+                        title: stale ? "上次升级进度" : status.statusTitle,
+                        progressPercent: progress, stale: stale)
+        }
+        return Self(placement: .fallback, evidence: evidence,
+                    title: stale && activeEvidence ? "上次升级进度" : status.statusTitle,
+                    progressPercent: progress, stale: stale)
+    }
+}
+
 struct VehicleDashboard: Codable, Equatable, Sendable {
     enum SpecialStatusKind: String, Codable, Equatable, Hashable, Sendable {
         case svt
@@ -136,6 +268,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
     let vehicleID: String
     let isConnected: Bool
     let stateCode: Int?
+    let stateSampledAt: Date?
     let mileage: Double?
     let isSwapping: Bool
     let isRepairing: Bool
@@ -162,11 +295,13 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
     let insideTemperature: Double?
     let outsideTemperature: Double?
     let updatedAt: Date
+    let liveDetails: VehicleLiveDetails?
 
     init(
         vehicleID: String,
         isConnected: Bool,
         stateCode: Int?,
+        stateSampledAt: Date? = nil,
         mileage: Double?,
         isSwapping: Bool,
         isRepairing: Bool = false,
@@ -192,11 +327,14 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         locationSampledAt: Date?,
         insideTemperature: Double?,
         outsideTemperature: Double?,
-        updatedAt: Date
+        updatedAt: Date,
+        liveDetails: VehicleLiveDetails? = nil
     ) {
+        self.liveDetails = liveDetails
         self.vehicleID = vehicleID
         self.isConnected = isConnected
         self.stateCode = stateCode
+        self.stateSampledAt = stateSampledAt
         self.mileage = mileage
         self.isSwapping = isSwapping
         self.isRepairing = isRepairing
@@ -230,6 +368,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         vehicleID = try container.decode(String.self, forKey: .vehicleID)
         isConnected = try container.decode(Bool.self, forKey: .isConnected)
         stateCode = try container.decodeIfPresent(Int.self, forKey: .stateCode)
+        stateSampledAt = try container.decodeIfPresent(Date.self, forKey: .stateSampledAt)
         mileage = try container.decodeIfPresent(Double.self, forKey: .mileage)
         isSwapping = try container.decodeIfPresent(Bool.self, forKey: .isSwapping) ?? false
         isRepairing = try container.decodeIfPresent(Bool.self, forKey: .isRepairing) ?? false
@@ -256,6 +395,7 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
         insideTemperature = try container.decodeIfPresent(Double.self, forKey: .insideTemperature)
         outsideTemperature = try container.decodeIfPresent(Double.self, forKey: .outsideTemperature)
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        liveDetails = try? container.decodeIfPresent(VehicleLiveDetails.self, forKey: .liveDetails)
     }
 
     var isFotaActive: Bool {
@@ -278,6 +418,67 @@ struct VehicleDashboard: Codable, Equatable, Sendable {
 
     var hasActiveSpecialStatus: Bool {
         !activeSpecialStatuses.isEmpty
+    }
+
+    /// The exterior vehicle_state=4 also occurs during OTA. Do not interpret
+    /// it as a swap without the independent special_status.swapping flag.
+    /// The independent OTA observation may be newer than the dashboard.
+    func confirmedOTAInstallation(
+        at now: Date,
+        observation: VehicleOTAObservation?,
+        observationUnavailable: Bool
+    ) -> VehicleOTAStatus? {
+        guard !observationUnavailable, let observation,
+              observation.vehicleID == vehicleID else { return nil }
+        let status = observation.status
+        guard status.isObservedInstallationPhase else { return nil }
+        if let latest = otaStatus, !latest.isObservedInstallationPhase, latest.code != nil,
+           latest.sampledAt.map({ $0 >= (status.sampledAt ?? .distantPast) }) ?? true {
+            return nil
+        }
+        if !status.isStale(at: now) { return status }
+
+        // OTA percentage may stop advancing/re-sampling during flashing. A new
+        // state=4 sample independently corroborates the same vehicle's latest
+        // installation phase, without refreshing the old progress timestamp.
+        // Bound correlation to a plausible upgrade window and require explicit
+        // no-swap evidence; unknown/stale exterior data cannot corroborate OTA.
+        guard stateCode == 4, !isSwapping,
+              ["0", "false"].contains(rawSpecialStatusFields?["swapping"] ?? ""),
+              let stateSampledAt, let otaSample = status.sampledAt,
+              (-60...300).contains(now.timeIntervalSince(stateSampledAt)),
+              stateSampledAt >= otaSample else { return nil }
+        let correlationWindow = max(1800, min(21600, Double(status.totalFlashDurationSeconds ?? 0) + 1800))
+        let age = now.timeIntervalSince(otaSample)
+        return (0...correlationWindow).contains(age) ? status : nil
+    }
+
+    func vehicleStateLabel(
+        at now: Date,
+        otaObservation: VehicleOTAObservation?,
+        otaUnavailable: Bool
+    ) -> String {
+        let installation = confirmedOTAInstallation(
+            at: now, observation: otaObservation, observationUnavailable: otaUnavailable
+        )
+        // Preserve explicit special states and never let inferred OTA mask a confirmed swap.
+        if isSVTActive { return "防盗追踪中" }
+        if isRepairing { return "维修中" }
+        if isFotaActive {
+            if let installation { return installation.code == 3 ? "安装准备中" : "系统升级中" }
+            return fotaPreparingCountdownSeconds != nil ? "准备系统升级" : "系统升级中"
+        }
+        if isSwapping { return "正在换电" }
+        if let installation {
+            return installation.code == 3 ? "安装准备中" : "系统升级中"
+        }
+        switch stateCode {
+        case 1: return "行驶中"
+        case 2: return "已驻车"
+        case 3: return "充电中"
+        case 4: return "车辆状态待确认 (4)"
+        default: return isConnected ? "车辆在线" : "车辆离线"
+        }
     }
 
     /// Vehicle is actively driving when stateCode == 1 and not in swap/repair/FOTA special modes.
@@ -375,6 +576,168 @@ struct VehicleCoordinate: Codable, Equatable, Sendable {
     }
 }
 
+/// Only allowlisted read-only telemetry; no raw vehicle identifiers or unrelated payload.
+struct VehicleLiveDetails: Codable, Equatable, Sendable {
+    struct Group: Codable, Equatable, Sendable {
+        let numbers: [String: Double]
+        let flags: [String: Bool]
+        let sampledAt: Date?
+
+        func code(_ key: String) -> Int? {
+            numbers[key].flatMap(Int.init(exactly:))
+        }
+
+        func freshness(at now: Date) -> String {
+            guard let sampledAt else { return "采样时间未知" }
+            if sampledAt > now.addingTimeInterval(60) { return "采样时间异常" }
+            return now.timeIntervalSince(sampledAt) > 300 ? "上次上报 · " + sampledAt.formatted(date: .abbreviated, time: .shortened)
+                : "采样 " + sampledAt.formatted(date: .omitted, time: .standard)
+        }
+
+        /// Timeline updates only when the displayed freshness category changes.
+        /// Include now for the first appearance and future boundaries for clock skew and staleness.
+        func freshnessUpdateDates(from now: Date) -> [Date] {
+            guard let sampledAt else { return [now] }
+            let boundaries = [
+                sampledAt.addingTimeInterval(-60),
+                sampledAt.addingTimeInterval(300.001)
+            ]
+            return [now] + boundaries.filter { $0 > now }
+        }
+
+        /// Applies only to the confirmed heating/ventilation and parking-mode switches.
+        /// Door, window, mirror and charger values use their own semantics.
+        static func switchLabel(_ value: Double?) -> String {
+            switch value {
+            case 0: return "关闭"
+            case 1: return "开启"
+            case let value?:
+                let raw = Int(exactly: value).map(String.init) ?? String(value)
+                return "未知 (\(raw))"
+            default: return "—"
+            }
+        }
+
+        /// Zero-filled third-row placeholders do not prove a third row exists.
+        /// For ET5T the model itself has no third row, regardless of raw placeholder values.
+        func showsThirdRowSeats(modelType: String?) -> Bool {
+            let normalized = modelType?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased().filter { $0.isLetter || $0.isNumber }
+            if normalized == "ET5T" || normalized == "ET5TOURING" { return false }
+            return ["seat_heat_thrd_le_sts", "seat_heat_thrd_ri_sts"].contains {
+                numbers[$0] == 1
+            }
+        }
+
+        static func doorLabel(_ value: Int?) -> String {
+            switch value {
+            case 0: return "打开"
+            case 1: return "关闭"
+            case let value?: return "未知 (\(value))"
+            default: return "—"
+            }
+        }
+
+        static func windowLabel(_ value: Int?) -> String {
+            switch value {
+            case 0, 1: return "关闭"
+            case let value? where (2...100).contains(value): return "打开 (\(value)%)"
+            case let value?: return "未知 (\(value))"
+            default: return "—"
+            }
+        }
+
+        func tyrePressure(_ prefix: String) -> Double? {
+            numbers[prefix + "_wheel_press_bar"].flatMap { $0 > 0 && $0 <= 10 ? $0 : nil }
+        }
+
+        func tyreTemperature(_ prefix: String) -> Double? {
+            numbers[prefix + "_wheel_temp"].flatMap { (-60...150).contains($0) ? $0 : nil }
+        }
+    }
+
+    let groups: [String: Group]
+
+    private struct Key: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(_ value: String) { stringValue = value }
+        init?(stringValue: String) { self.init(stringValue) }
+        init?(intValue: Int) { return nil }
+    }
+
+    static let wheels = ["front_left", "front_right", "rear_left", "rear_right"]
+    private static let numberKeys: [String: [String]] = [
+        "tyre_status": wheels.flatMap { prefix in
+            ["_wheel_press_bar", "_wheel_temp", "_wheel_press_alarm", "_wheel_temp_alarm"].map { prefix + $0 }
+        },
+        "door_status": wheels.map { "door_ajar_" + $0 + "_status" } +
+            ["engine_hood_ajar_status", "tailgate_ajar_status", "second_charge_port_ajar_status"],
+        "window_status": wheels.map { "win_" + $0 + "_posn" } + ["sun_roof_posn", "mirr_frnt_le_sts", "mirr_frnt_ri_sts"],
+        "heating_status": ["btry_warm_up_sts", "hv_batt_pre_sts", "steer_wheel_heat_sts"] +
+            ["frnt_le", "frnt_ri", "re_le", "re_ri", "thrd_le", "thrd_ri"].map { "seat_heat_" + $0 + "_sts" } +
+            ["frnt_le", "frnt_ri", "re_le", "re_ri"].map { "seat_vent_" + $0 + "_sts" },
+        "offcar_mode_status": ["camping_mode", "pet_mode", "defender_mode", "power_hold_mode"],
+        "soc_status": ["lock_soc", "max_chrg_crrnt_set_lim", "v2l_status", "v2l_dischrg_pwr", "charger_type"]
+    ]
+    private static let flagKeys: [String: [String]] = [
+        "hvac_status": ["air_conditioner_on"],
+        "connection_status": ["adc_connected", "cdc_connected"]
+    ]
+
+    init?(telemetry decoder: Decoder) {
+        guard let root = try? decoder.container(keyedBy: Key.self) else { return nil }
+        var result: [String: Group] = [:]
+        for name in Set(Self.numberKeys.keys).union(Self.flagKeys.keys) {
+            guard let group = try? root.nestedContainer(keyedBy: Key.self, forKey: Key(name)) else { continue }
+            func number(_ name: String) -> Double? {
+                let key = Key(name)
+                let value = (try? group.decode(Double.self, forKey: key)) ??
+                    (try? group.decode(String.self, forKey: key)).flatMap(Double.init)
+                return value.flatMap { $0.isFinite ? $0 : nil }
+            }
+            func flag(_ name: String) -> Bool? {
+                let key = Key(name)
+                if let value = try? group.decode(Bool.self, forKey: key) { return value }
+                if let value = number(name), value == 0 || value == 1 { return value == 1 }
+                switch (try? group.decode(String.self, forKey: key))?.lowercased() {
+                case "true": return true
+                case "false": return false
+                default: return nil
+                }
+            }
+            var numbers: [String: Double] = [:]
+            for name in Self.numberKeys[name] ?? [] { numbers[name] = number(name) }
+            var flags: [String: Bool] = [:]
+            for name in Self.flagKeys[name] ?? [] { flags[name] = flag(name) }
+            guard !numbers.isEmpty || !flags.isEmpty else { continue }
+            let sample = number("sample_time") ?? number("event_time") ?? number("update_time")
+            let date = sample.flatMap { raw -> Date? in
+                guard raw > 0 else { return nil }
+                let seconds = raw >= 10_000_000_000 ? raw / 1000 : raw
+                guard seconds < 253_402_300_800 else { return nil }
+                return Date(timeIntervalSince1970: seconds)
+            }
+            result[name] = Group(numbers: numbers, flags: flags, sampledAt: date)
+        }
+        guard !result.isEmpty else { return nil }
+        groups = result
+    }
+
+    private init(groups: [String: Group]) { self.groups = groups }
+
+    /// Select a complete group, not individual fields from different vehicle samples.
+    static func merge(status: Self?, widget: Self?) -> Self? {
+        var groups = widget?.groups ?? [:]
+        for (name, group) in status?.groups ?? [:] {
+            if let existing = groups[name], let time = existing.sampledAt,
+               group.sampledAt.map({ $0 < time }) ?? true { continue }
+            groups[name] = group
+        }
+        return groups.isEmpty ? nil : Self(groups: groups)
+    }
+}
+
 struct NIOVehicleStatusResponse: Decodable, Sendable {
     let resultCode: String
     let serverTime: Int64?
@@ -394,6 +757,7 @@ struct NIOVehicleStatusResponse: Decodable, Sendable {
         let positionStatus: PositionStatus?
         let socStatus: NIOWidgetInfoResponse.SOCStatus?
         let hvacStatus: HVACStatus?
+        let liveDetails: VehicleLiveDetails?
 
         enum CodingKeys: String, CodingKey {
             case vehicleID = "vehicle_id"
@@ -404,6 +768,18 @@ struct NIOVehicleStatusResponse: Decodable, Sendable {
             case socStatus = "soc_status"
             case hvacStatus = "hvac_status"
         }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            vehicleID = try c.decode(String.self, forKey: .vehicleID)
+            connectionStatus = try c.decodeIfPresent(ConnectionStatus.self, forKey: .connectionStatus)
+            exteriorStatus = try c.decodeIfPresent(ExteriorStatus.self, forKey: .exteriorStatus)
+            specialStatus = try c.decodeIfPresent(SpecialStatus.self, forKey: .specialStatus)
+            positionStatus = try c.decodeIfPresent(PositionStatus.self, forKey: .positionStatus)
+            socStatus = try c.decodeIfPresent(NIOWidgetInfoResponse.SOCStatus.self, forKey: .socStatus)
+            hvacStatus = try c.decodeIfPresent(HVACStatus.self, forKey: .hvacStatus)
+            liveDetails = VehicleLiveDetails(telemetry: decoder)
+        }
     }
 
     struct ConnectionStatus: Decodable, Sendable {
@@ -413,10 +789,37 @@ struct NIOVehicleStatusResponse: Decodable, Sendable {
     struct ExteriorStatus: Decodable, Sendable {
         let mileage: Double?
         let vehicleState: Int?
+        let sampleTime: Int64?
 
         enum CodingKeys: String, CodingKey {
             case mileage
             case vehicleState = "vehicle_state"
+            case sampleTime = "sample_time"
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            mileage = try values.decodeIfPresent(Double.self, forKey: .mileage)
+            vehicleState = try values.decodeIfPresent(Int.self, forKey: .vehicleState)
+            sampleTime = (try? values.decode(Int64.self, forKey: .sampleTime))
+                ?? (try? values.decode(String.self, forKey: .sampleTime)).flatMap {
+                    Int64($0.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+        }
+
+        var sampledAt: Date? {
+            guard let sampleTime, sampleTime > 0 else { return nil }
+            let seconds = sampleTime < 10_000_000_000 ? Double(sampleTime) : Double(sampleTime) / 1000
+            return Date(timeIntervalSince1970: seconds)
+        }
+
+        static func mostRecent(_ primary: Self?, _ fallback: Self?) -> Self? {
+            guard primary?.vehicleState != nil else { return fallback }
+            guard fallback?.vehicleState != nil else { return primary }
+            if let fallbackTime = fallback?.sampledAt, fallbackTime > (primary?.sampledAt ?? .distantPast) {
+                return fallback
+            }
+            return primary
         }
     }
 
@@ -572,6 +975,7 @@ struct NIOWidgetInfoResponse: Decodable, Sendable {
         let otaStatus: VehicleOTAStatus?
         let socStatus: SOCStatus?
         let doorStatus: DoorStatus?
+        let liveDetails: VehicleLiveDetails?
 
         enum CodingKeys: String, CodingKey {
             case vehicleID = "vehicle_id"
@@ -590,6 +994,7 @@ struct NIOWidgetInfoResponse: Decodable, Sendable {
             specialStatus = try c.decodeIfPresent(NIOVehicleStatusResponse.SpecialStatus.self, forKey: .specialStatus)
             socStatus = try c.decodeIfPresent(SOCStatus.self, forKey: .socStatus)
             doorStatus = try c.decodeIfPresent(DoorStatus.self, forKey: .doorStatus)
+            liveDetails = VehicleLiveDetails(telemetry: decoder)
             // An absent or malformed OTA object must not break the other widgets.
             otaStatus = try? c.decodeIfPresent(VehicleOTAStatus.self, forKey: .otaStatus)
         }
@@ -3288,13 +3693,16 @@ struct BackendClient: Sendable {
             }
             return merged.isEmpty ? nil : merged
         }()
+        let exterior = NIOVehicleStatusResponse.ExteriorStatus.mostRecent(
+            status.data.exteriorStatus, widgetStatus.exteriorStatus
+        )
         return VehicleDashboard(
             vehicleID: status.data.vehicleID,
             isConnected: status.data.connectionStatus?.connected
                 ?? widgetStatus.connectionStatus?.connected
                 ?? false,
-            stateCode: status.data.exteriorStatus?.vehicleState
-                ?? widgetStatus.exteriorStatus?.vehicleState,
+            stateCode: exterior?.vehicleState,
+            stateSampledAt: exterior?.sampledAt,
             mileage: status.data.exteriorStatus?.mileage
                 ?? widgetStatus.exteriorStatus?.mileage,
             isSwapping: (statusSpecial?.swapping ?? widgetSpecial?.swapping ?? 0) != 0,
@@ -3332,7 +3740,8 @@ struct BackendClient: Sendable {
             locationSampledAt: position?.sampleTime.flatMap(Self.dateFromUnixTimestamp),
             insideTemperature: status.data.hvacStatus?.temperature,
             outsideTemperature: status.data.hvacStatus?.outsideTemperature,
-            updatedAt: Date()
+            updatedAt: Date(),
+            liveDetails: VehicleLiveDetails.merge(status: status.data.liveDetails, widget: widgetStatus.liveDetails)
         )
     }
 
