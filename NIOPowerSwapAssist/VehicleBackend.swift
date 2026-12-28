@@ -1185,6 +1185,54 @@ struct VehicleActionOutcome: Decodable, Equatable, Sendable {
     let mirrors: String?
 }
 
+struct SwapPriceSummary: Decodable, Equatable, Sendable {
+    let orderCount: Int
+    let matchedOrderCount: Int
+    let energyKWh: Double
+    let grossCNY: Double
+    let paidCNY: Double
+    let couponCNY: Double
+    let grossCNYPerKWh: Double?
+    let paidCNYPerKWh: Double?
+    let savedCNYPerKWh: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case orderCount = "order_count"
+        case matchedOrderCount = "matched_order_count"
+        case energyKWh = "energy_kwh"
+        case grossCNY = "gross_cny"
+        case paidCNY = "paid_cny"
+        case couponCNY = "coupon_cny"
+        case grossCNYPerKWh = "gross_cny_per_kwh"
+        case paidCNYPerKWh = "paid_cny_per_kwh"
+        case savedCNYPerKWh = "saved_cny_per_kwh"
+    }
+}
+
+struct SwapPriceBucket: Decodable, Equatable, Identifiable, Sendable {
+    let periodStart: String
+    let summary: SwapPriceSummary
+    var id: String { periodStart }
+
+    enum CodingKeys: String, CodingKey {
+        case periodStart = "period_start"
+        case summary
+    }
+}
+
+struct SwapPriceAnalysis: Decodable, Equatable, Sendable {
+    let summary: SwapPriceSummary
+    let granularity: String
+    let timezone: String
+    let trend: [SwapPriceBucket]
+    let unlinkedRecordCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case summary, granularity, timezone, trend
+        case unlinkedRecordCount = "unlinked_record_count"
+    }
+}
+
 struct EnergyStats: Decodable, Equatable, Sendable {
     let from: Date
     let to: Date
@@ -1198,6 +1246,7 @@ struct EnergyStats: Decodable, Equatable, Sendable {
     let paidAmountCoveredCount: Int
     let swapEnergyKWhKnown: Double
     let swapEnergyCoveredCount: Int
+    let swapPriceAnalysis: SwapPriceAnalysis?
     let chargingEnergyKWhEstimated: Double?
     let chargingEnergyKWhFromPower: Double
     let chargingEnergyKWhFromSOC: Double
@@ -1224,6 +1273,7 @@ struct EnergyStats: Decodable, Equatable, Sendable {
         case paidAmountCoveredCount = "paid_amount_covered_count"
         case swapEnergyKWhKnown = "swap_energy_kwh_known"
         case swapEnergyCoveredCount = "swap_energy_covered_count"
+        case swapPriceAnalysis = "swap_price_analysis"
         case chargingEnergyKWhEstimated = "charging_energy_kwh_estimated"
         case chargingEnergyKWhFromPower = "charging_energy_kwh_from_power"
         case chargingEnergyKWhFromSOC = "charging_energy_kwh_from_soc"
@@ -1268,6 +1318,7 @@ struct EnergyStats: Decodable, Equatable, Sendable {
         paidAmountCoveredCount = try values.decode(Int.self, forKey: .paidAmountCoveredCount)
         swapEnergyKWhKnown = try values.decode(Double.self, forKey: .swapEnergyKWhKnown)
         swapEnergyCoveredCount = try values.decode(Int.self, forKey: .swapEnergyCoveredCount)
+        swapPriceAnalysis = try values.decodeIfPresent(SwapPriceAnalysis.self, forKey: .swapPriceAnalysis)
         chargingEnergyKWhEstimated = try values.decodeIfPresent(Double.self, forKey: .chargingEnergyKWhEstimated)
         chargingEnergyKWhFromPower = try values.decode(Double.self, forKey: .chargingEnergyKWhFromPower)
         chargingEnergyKWhFromSOC = try values.decode(Double.self, forKey: .chargingEnergyKWhFromSOC)

@@ -93,7 +93,7 @@ OAuth 细节：
 |---|---|---|---|---|
 | `nio_swaps` | GET | `/api/v1/swaps` | `limit` `offset` `include_candidates` | 换电事件列表 |
 | `nio_swap` | GET | `/api/v1/swaps/{id}` | — | 单条换电事件 |
-| `nio_energy_stats` | GET | `/api/v1/energy/stats` | `from` `to`（**必填**，ISO-8601 UTC） | 区间换电次数、费用分项、优惠券、换电/充电电量 |
+| `nio_energy_stats` | GET | `/api/v1/energy/stats` | `from` `to`（**必填**，ISO-8601 UTC） | 区间换电次数、费用分项、优惠券、换电/充电电量及同一批已支付订单的优惠前后加权单价与趋势 |
 
 ### 服务订单
 

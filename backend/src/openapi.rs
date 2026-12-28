@@ -122,7 +122,7 @@ pub fn document() -> Value {
     let mut stats = operation(
         "energyStats",
         "换电与充电区间统计",
-        "按 [from,to) 统计已确认换电；当月换电次数按北京时间自然月单独统计。费用和换电电量仅汇总已知数据并附覆盖条数；充电电量优先由相邻功率采样积分，缺功率时用最近一次换上电池容量乘 SOC 增量估算；超过 15 分钟的采样间隔不推算。",
+        "按 [from,to) 统计已确认换电；当月换电次数按北京时间自然月单独统计。费用和换电电量仅汇总已知数据并附覆盖条数；单价使用同一批费用可核实、已支付且具有精确电量的订单作电量加权比较，趋势按北京时间分组；充电电量优先由相邻功率采样积分，缺功率时用最近一次换上电池容量乘 SOC 增量估算；超过 15 分钟的采样间隔不推算。",
         "换电与订单",
         "EnergyStats",
         true,
@@ -1676,6 +1676,86 @@ fn schemas() -> Value {
     );
 
     add(
+        "SwapPriceSummary",
+        object(
+            "同一批已支付、明细可核对、具有正数精确换电电量的订单；未匹配记录不计入任何金额或电量。",
+            &[
+                ("order_count", integer("区间唯一已确认订单数。")),
+                (
+                    "matched_order_count",
+                    integer("具备可比较费用及电量的订单数。"),
+                ),
+                ("energy_kwh", number("匹配订单精确换电电量合计。")),
+                ("gross_cny", number("匹配订单优惠前电费与服务费合计。")),
+                ("paid_cny", number("匹配订单实付金额合计。")),
+                ("coupon_cny", number("匹配订单优惠券减免额合计。")),
+                (
+                    "gross_cny_per_kwh",
+                    opt(
+                        number("优惠前金额合计 / 精确电量合计。"),
+                        "无匹配订单时为 null。",
+                    ),
+                ),
+                (
+                    "paid_cny_per_kwh",
+                    opt(
+                        number("实付金额合计 / 精确电量合计。"),
+                        "无匹配订单时为 null；全额券抵扣可为 0。",
+                    ),
+                ),
+                (
+                    "saved_cny_per_kwh",
+                    opt(
+                        number("优惠券减免额合计 / 精确电量合计。"),
+                        "无匹配订单时为 null。",
+                    ),
+                ),
+            ],
+            None,
+        ),
+    );
+    add(
+        "SwapPriceBucket",
+        object(
+            "按北京时间开始的自然日、周一或自然月汇总，仅包含查询区间内订单。",
+            &[
+                ("period_start", json!({"type":"string","format":"date"})),
+                ("summary", reference("SwapPriceSummary")),
+            ],
+            None,
+        ),
+    );
+    add(
+        "SwapPriceAnalysis",
+        object(
+            "换电单价和趋势；相同订单的金额和电量配对后汇总，缺失值不作为零元。",
+            &[
+                ("summary", reference("SwapPriceSummary")),
+                (
+                    "granularity",
+                    json!({"type":"string","enum":["day","week","month"]}),
+                ),
+                (
+                    "timezone",
+                    json!({"type":"string","enum":["Asia/Shanghai"]}),
+                ),
+                (
+                    "trend",
+                    array(
+                        "SwapPriceBucket",
+                        "按时间排序；无订单日期不返回，未匹配订单的单价为 null。",
+                    ),
+                ),
+                (
+                    "unlinked_record_count",
+                    integer("没有订单号的已确认记录数，不参与单价。"),
+                ),
+            ],
+            None,
+        ),
+    );
+
+    add(
         "EnergyStats",
         object(
             "区间统计；known 字段只汇总有证据的记录，充电电量优先功率积分，缺功率时依据最近换上电池容量与 SOC 增量估算。",
@@ -1706,6 +1786,7 @@ fn schemas() -> Value {
                     integer("具有实际支付额的换电笔数。"),
                 ),
                 ("swap_energy_kwh_known", number("已知换电电量，kWh。")),
+                ("swap_price_analysis", reference("SwapPriceAnalysis")),
                 (
                     "swap_energy_covered_count",
                     integer("具有精确换电电量的笔数。"),

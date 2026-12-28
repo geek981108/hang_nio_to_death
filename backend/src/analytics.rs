@@ -1,7 +1,7 @@
 //! Historical energy and swap-cost aggregates. Missing measurements stay visible.
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Utc};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::models::{SwapEvent, VehicleChargingSample};
 
@@ -19,6 +19,7 @@ pub struct EnergyStats {
     pub paid_amount_covered_count: usize,
     pub swap_energy_kwh_known: f64,
     pub swap_energy_covered_count: usize,
+    pub swap_price_analysis: SwapPriceAnalysis,
     pub charging_energy_kwh_estimated: Option<f64>,
     pub charging_energy_kwh_from_power: f64,
     pub charging_energy_kwh_from_soc: f64,
@@ -32,6 +33,189 @@ pub struct EnergyStats {
     pub energy_coverage_complete: bool,
     pub current_month_swap_count: i64,
     pub current_month_timezone: &'static str,
+}
+
+/// All ratios use the same settled, exact-energy cohort. Never divide independently
+/// covered fee and energy totals, or treat an unknown price as a free swap.
+#[derive(Debug, Serialize)]
+pub struct SwapPriceAnalysis {
+    pub summary: SwapPriceSummary,
+    pub granularity: &'static str,
+    pub timezone: &'static str,
+    pub trend: Vec<SwapPriceBucket>,
+    pub unlinked_record_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SwapPriceSummary {
+    pub order_count: usize,
+    pub matched_order_count: usize,
+    pub energy_kwh: f64,
+    pub gross_cny: f64,
+    pub paid_cny: f64,
+    pub coupon_cny: f64,
+    pub gross_cny_per_kwh: Option<f64>,
+    pub paid_cny_per_kwh: Option<f64>,
+    pub saved_cny_per_kwh: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SwapPriceBucket {
+    pub period_start: NaiveDate,
+    pub summary: SwapPriceSummary,
+}
+
+#[derive(Default)]
+struct SwapPriceAccumulator {
+    orders: usize,
+    matched: usize,
+    energy: f64,
+    gross: f64,
+    paid: f64,
+    coupon: f64,
+}
+
+impl SwapPriceAccumulator {
+    fn observe(&mut self, swap: &SwapEvent) {
+        self.orders += 1;
+        let Some((energy, gross, paid, coupon)) = comparable_swap_price(swap) else {
+            return;
+        };
+        self.matched += 1;
+        self.energy += energy;
+        self.gross += gross;
+        self.paid += paid;
+        self.coupon += coupon;
+    }
+
+    fn finish(self) -> SwapPriceSummary {
+        let rate = |amount: f64| {
+            (self.matched > 0 && self.energy > 0.0)
+                .then(|| (amount / self.energy * 10_000.0).round() / 10_000.0)
+        };
+        SwapPriceSummary {
+            order_count: self.orders,
+            matched_order_count: self.matched,
+            energy_kwh: rounded(self.energy),
+            gross_cny: rounded(self.gross),
+            paid_cny: rounded(self.paid),
+            coupon_cny: rounded(self.coupon),
+            gross_cny_per_kwh: rate(self.gross),
+            paid_cny_per_kwh: rate(self.paid),
+            saved_cny_per_kwh: rate(self.coupon),
+        }
+    }
+}
+
+/// The list API can carry the *pre*-discount amount in priceCash. Only accept
+/// the reported net amount if it reconciles to identifiable original fees less
+/// coupon deductions and the order explicitly reports payment as settled.
+fn comparable_swap_price(swap: &SwapEvent) -> Option<(f64, f64, f64, f64)> {
+    let status = swap.order_status_name.as_deref()?;
+    if !(status.contains("已支付") || status.contains("支付完成"))
+        || ["待支付", "未支付", "退款", "取消"]
+            .iter()
+            .any(|s| status.contains(s))
+        || swap.price_currency.as_deref() != Some("CNY")
+    {
+        return None;
+    }
+    let energy = swap
+        .exact_energy_kwh
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let paid = swap.price_amount.filter(|v| v.is_finite() && *v >= 0.0)?;
+    let mut gross = 0.0;
+    let mut coupon = 0.0;
+    let mut has_fee = false;
+    for item in &swap.payment_items {
+        if !item.amount.is_finite() {
+            return None;
+        }
+        if item.amount < 0.0 && (item.name.contains("券") || item.name.contains("优惠")) {
+            coupon += -item.amount;
+        } else if item.amount >= 0.0
+            && (item.name.contains("电费") || item.name.contains("服务费"))
+            && !item.name.contains("券")
+            && !item.name.contains("优惠")
+        {
+            has_fee = true;
+            gross += item.amount;
+        } else {
+            // Other payment lines are ambiguous; don't invent a coupon discount.
+            return None;
+        }
+    }
+    if !has_fee || coupon > gross + 0.005 || (gross - coupon - paid).abs() > 0.011 {
+        return None;
+    }
+    Some((energy, gross, paid, coupon))
+}
+
+pub fn swap_price_analysis(
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    swaps: &[SwapEvent],
+) -> SwapPriceAnalysis {
+    let china = FixedOffset::east_opt(8 * 3600).expect("valid China offset");
+    let days = (to - from).num_days();
+    let granularity = if days <= 45 {
+        "day"
+    } else if days <= 180 {
+        "week"
+    } else {
+        "month"
+    };
+    // One observation per order, preferring the most recently updated receipt.
+    let mut by_order: BTreeMap<&str, &SwapEvent> = BTreeMap::new();
+    let mut unlinked_record_count = 0;
+    for swap in swaps {
+        if swap.status != "confirmed" || swap.occurred_at < from || swap.occurred_at >= to {
+            continue;
+        }
+        let Some(order) = swap
+            .order_no
+            .as_deref()
+            .filter(|order| !order.trim().is_empty())
+        else {
+            unlinked_record_count += 1;
+            continue;
+        };
+        by_order
+            .entry(order)
+            .and_modify(|previous| {
+                if (swap.updated_at, &swap.id) > (previous.updated_at, &previous.id) {
+                    *previous = swap;
+                }
+            })
+            .or_insert(swap);
+    }
+    let mut summary = SwapPriceAccumulator::default();
+    let mut buckets = BTreeMap::<NaiveDate, SwapPriceAccumulator>::new();
+    for swap in by_order.values() {
+        summary.observe(swap);
+        let local_day = swap.occurred_at.with_timezone(&china).date_naive();
+        let period_start = match granularity {
+            "day" => local_day,
+            "week" => {
+                local_day - Duration::days(i64::from(local_day.weekday().num_days_from_monday()))
+            }
+            _ => local_day.with_day(1).expect("first day of month"),
+        };
+        buckets.entry(period_start).or_default().observe(swap);
+    }
+    SwapPriceAnalysis {
+        summary: summary.finish(),
+        granularity,
+        timezone: "Asia/Shanghai",
+        trend: buckets
+            .into_iter()
+            .map(|(period_start, values)| SwapPriceBucket {
+                period_start,
+                summary: values.finish(),
+            })
+            .collect(),
+        unlinked_record_count,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -272,6 +456,7 @@ pub fn calculate(
         paid_amount_covered_count: paid_covered,
         swap_energy_kwh_known: rounded(swap_kwh),
         swap_energy_covered_count: energy_covered,
+        swap_price_analysis: swap_price_analysis(from, to, swaps),
         charging_energy_kwh_estimated: charging_known.map(rounded),
         charging_energy_kwh_from_power: rounded(charging.power_kwh),
         charging_energy_kwh_from_soc: rounded(charging.soc_kwh),
@@ -310,6 +495,124 @@ mod tests {
             charging_power: Some(power),
             charging_voltage: None,
         }
+    }
+
+    fn swap_fixture(
+        id: &str,
+        at: DateTime<Utc>,
+        energy: Option<f64>,
+        gross: f64,
+        coupon: f64,
+    ) -> SwapEvent {
+        use crate::models::SwapPaymentItem;
+        let mut payment_items = vec![SwapPaymentItem {
+            name: "电费".into(),
+            amount: gross,
+            payment_type: None,
+        }];
+        if coupon > 0.0 {
+            payment_items.push(SwapPaymentItem {
+                name: "换电服务费优惠券".into(),
+                amount: -coupon,
+                payment_type: None,
+            });
+        }
+        SwapEvent {
+            id: id.into(),
+            status: "confirmed".into(),
+            occurred_at: at,
+            station_key: None,
+            station_name: None,
+            station_address: None,
+            order_no: Some(id.into()),
+            order_status_name: Some("换电已完成，已支付".into()),
+            price_amount: Some(gross - coupon),
+            price_currency: Some("CNY".into()),
+            price_description: None,
+            payment_items,
+            exact_energy_kwh: energy,
+            estimated_energy_kwh: Some(20.0),
+            energy_source: "order".into(),
+            outgoing_battery_id: None,
+            outgoing_production_date: None,
+            outgoing_capacity_kwh: None,
+            outgoing_soc_percent: None,
+            incoming_battery_id: None,
+            incoming_production_date: None,
+            incoming_capacity_kwh: None,
+            incoming_soc_percent: None,
+            battery_source: "unknown".into(),
+            confidence: "confirmed".into(),
+            evidence: None,
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
+    #[test]
+    fn swap_price_uses_same_weighted_cohort_and_local_day() {
+        let from = Utc.with_ymd_and_hms(2026, 12, 27, 16, 0, 0).unwrap();
+        let to = from + Duration::days(2);
+        let a = swap_fixture("a", from, Some(10.0), 20.0, 10.0);
+        let b = swap_fixture("b", from + Duration::hours(3), Some(40.0), 40.0, 0.0);
+        let c = swap_fixture("c", from + Duration::days(1), Some(20.0), 20.0, 20.0);
+        let missing = swap_fixture("missing", from, None, 90.0, 0.0);
+        let mut unpaid = swap_fixture("unpaid", from, Some(50.0), 50.0, 0.0);
+        unpaid.order_status_name = Some("换电已完成，待支付".into());
+        let mut mismatch = swap_fixture("mismatch", from, Some(30.0), 35.0, 5.0);
+        mismatch.price_amount = Some(35.0);
+        let zero = swap_fixture("zero", from, Some(0.0), 10.0, 0.0);
+        let mut unlinked = swap_fixture("unlinked", from, Some(1.0), 1.0, 0.0);
+        unlinked.order_no = None;
+        let mut candidate = swap_fixture("candidate", from, Some(10.0), 20.0, 0.0);
+        candidate.status = "observed_candidate".into();
+        let outside = swap_fixture("outside", to, Some(10.0), 10.0, 0.0);
+        let mut old_a = a.clone();
+        old_a.id = "duplicate".into();
+        old_a.updated_at -= Duration::seconds(1);
+        old_a.price_amount = Some(999.0);
+        let result = swap_price_analysis(
+            from,
+            to,
+            &[
+                a, b, c, missing, unpaid, mismatch, zero, unlinked, candidate, outside, old_a,
+            ],
+        );
+        let s = result.summary;
+        assert_eq!(s.order_count, 7);
+        assert_eq!(s.matched_order_count, 3);
+        assert_eq!(s.energy_kwh, 70.0);
+        assert_eq!(s.gross_cny, 80.0);
+        assert_eq!(s.paid_cny, 50.0);
+        assert_eq!(s.coupon_cny, 30.0);
+        assert_eq!(s.gross_cny_per_kwh, Some(1.1429));
+        assert_eq!(s.paid_cny_per_kwh, Some(0.7143));
+        assert_eq!(s.saved_cny_per_kwh, Some(0.4286));
+        assert_eq!(result.unlinked_record_count, 1);
+        assert_eq!(result.granularity, "day");
+        assert_eq!(result.trend.len(), 2);
+        assert_eq!(result.trend[0].period_start.to_string(), "2026-12-28");
+        assert_eq!(result.trend[0].summary.paid_cny_per_kwh, Some(1.0));
+        assert_eq!(result.trend[1].summary.paid_cny_per_kwh, Some(0.0));
+    }
+
+    #[test]
+    fn swap_price_missing_receipts_are_not_free_and_long_ranges_group() {
+        let from = Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap();
+        let mut missing = swap_fixture("missing", from, Some(10.0), 20.0, 0.0);
+        missing.payment_items.clear();
+        let r = swap_price_analysis(from, from + Duration::days(100), &[missing.clone()]);
+        assert_eq!(r.granularity, "week");
+        assert_eq!(r.summary.matched_order_count, 0);
+        assert_eq!(r.summary.paid_cny_per_kwh, None);
+        assert_eq!(r.trend[0].period_start.to_string(), "2026-09-28");
+        assert_eq!(r.trend[0].summary.gross_cny_per_kwh, None);
+        let r = swap_price_analysis(from, from + Duration::days(365), &[missing]);
+        assert_eq!(r.granularity, "month");
+        assert_eq!(r.trend[0].period_start.to_string(), "2026-10-01");
+        let r = swap_price_analysis(from, from + Duration::days(1), &[]);
+        assert!(r.trend.is_empty());
+        assert_eq!(r.summary.paid_cny_per_kwh, None);
     }
 
     #[test]

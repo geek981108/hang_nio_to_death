@@ -971,6 +971,32 @@ struct NIOPowerSwapAssistTests {
         #expect(!stats.energyCoverageComplete)
         #expect(stats.chargingSegmentsUncovered == 3)
         #expect(stats.swapEnergyCoveredCount == 1)
+        #expect(stats.swapPriceAnalysis == nil) // Old backend remains compatible.
+        let newStats = """
+        {
+          "summary":{"order_count":3,"matched_order_count":2,"energy_kwh":50,
+            "gross_cny":60,"paid_cny":45,"coupon_cny":15,
+            "gross_cny_per_kwh":1.2,"paid_cny_per_kwh":0.9,"saved_cny_per_kwh":0.3},
+          "granularity":"day","timezone":"Asia/Shanghai","unlinked_record_count":1,
+          "trend":[
+            {"period_start":"2026-10-01","summary":{"order_count":1,"matched_order_count":1,
+              "energy_kwh":10,"gross_cny":10,"paid_cny":0,"coupon_cny":10,
+              "gross_cny_per_kwh":1,"paid_cny_per_kwh":0,"saved_cny_per_kwh":1}},
+            {"period_start":"2026-10-02","summary":{"order_count":1,"matched_order_count":0,
+              "energy_kwh":0,"gross_cny":0,"paid_cny":0,"coupon_cny":0,
+              "gross_cny_per_kwh":null,"paid_cny_per_kwh":null,"saved_cny_per_kwh":null}}
+          ]
+        }
+        """
+        var object = try #require(JSONSerialization.jsonObject(with: Data(statsJSON.utf8)) as? [String: Any])
+        object["swap_price_analysis"] = try JSONSerialization.jsonObject(with: Data(newStats.utf8))
+        let updated = try JSONDecoder().decode(EnergyStats.self, from: JSONSerialization.data(withJSONObject: object))
+        let analysis = try #require(updated.swapPriceAnalysis)
+        #expect(analysis.summary.matchedOrderCount == 2)
+        #expect(analysis.summary.paidCNYPerKWh == 0.9)
+        #expect(analysis.unlinkedRecordCount == 1)
+        #expect(analysis.trend[0].summary.paidCNYPerKWh == 0)
+        #expect(analysis.trend[1].summary.paidCNYPerKWh == nil)
 
         let couponsJSON = """
         {"amount":1,"coupons":[{

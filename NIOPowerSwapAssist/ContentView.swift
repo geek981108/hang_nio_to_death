@@ -1,3 +1,4 @@
+import Charts
 import CoreData
 import SwiftUI
 
@@ -1118,6 +1119,18 @@ private struct EnergyAndCouponsView: View {
 
     @ViewBuilder
     private func statisticsContent(_ stats: EnergyStats) -> some View {
+        if let analysis = stats.swapPriceAnalysis {
+            SwapUnitPriceCard(analysis: analysis, from: stats.from, to: stats.to)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                sectionTitle("换电单价", icon: "chart.xyaxis.line")
+                Text("当前后端尚未提供同一批订单的单价统计。更新后端即可使用。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .dataCard()
+        }
         LazyVGrid(columns: columns, spacing: 12) {
             metricCard("区间换电", "\(stats.swapCount) 次", "arrow.triangle.2.circlepath", AppPalette.blue)
             metricCard("本月换电", "\(stats.currentMonthSwapCount) 次", "calendar.badge.clock", AppPalette.violet)
@@ -1429,6 +1442,250 @@ private struct EnergyAndCouponsView: View {
 
     private func kWh(_ value: Double) -> String { String(format: "%.2f kWh", value) }
     private func percent(_ value: Double) -> String { String(format: "%.1f%%", value) }
+}
+
+/// The comparison is intentionally on one matched set of receipts. This card
+/// reads the backend's ratios, never divides the independently covered totals.
+private struct SwapUnitPriceCard: View {
+    let analysis: SwapPriceAnalysis
+    let from: Date
+    let to: Date
+
+    private var summary: SwapPriceSummary { analysis.summary }
+    private var hasPrice: Bool { summary.paidCNYPerKWh != nil }
+    private var granularity: String {
+        switch analysis.granularity {
+        case "day": return "日"
+        case "week": return "周"
+        default: return "月"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .firstTextBaseline) {
+                Label("换电单价", systemImage: "chart.xyaxis.line")
+                    .font(.headline)
+                Spacer()
+                Text("¥ / kWh")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Text(resultRange)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if hasPrice {
+                hero
+                Divider()
+                HStack(alignment: .top, spacing: 8) {
+                    total("换得电量", value: String(format: "%.1f", summary.energyKWh), unit: "kWh")
+                    total("优惠前", value: String(format: "¥%.2f", summary.grossCNY), unit: "总费用")
+                    total("优惠后", value: String(format: "¥%.2f", summary.paidCNY), unit: "实付")
+                }
+                Divider()
+                trend
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "chart.bar.xaxis")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text("暂无可比较单价")
+                        .font(.subheadline.weight(.semibold))
+                    Text(summary.orderCount == 0 ? "这个区间没有已确认订单。" : "尚无同时具备已支付金额、优惠前费用和精确换电电量的订单。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+            }
+            coverage
+        }
+        .dataCard()
+    }
+
+    private var hero: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 14) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("优惠后 · 实际平均")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AppPalette.green)
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        Text(rate(summary.paidCNYPerKWh, digits: 3))
+                            .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                            .monospacedDigit()
+                            .minimumScaleFactor(0.7)
+                        Text("元/度").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+                VStack(alignment: .trailing, spacing: 5) {
+                    Text("优惠前")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Text(rate(summary.grossCNYPerKWh, digits: 3))
+                        .font(.title2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .minimumScaleFactor(0.7)
+                }
+            }
+            HStack(spacing: 7) {
+                Image(systemName: "ticket.fill")
+                Text("每度省 ¥\(rate(summary.savedCNYPerKWh, digits: 3))")
+                Spacer(minLength: 4)
+                Text(String(format: "合计优惠 ¥%.2f", summary.couponCNY))
+            }
+            .font(.caption.weight(.semibold).monospacedDigit())
+            .foregroundStyle(AppPalette.green)
+            .padding(12)
+            .background(AppPalette.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+        }
+        .padding(14)
+        .background(AppPalette.green.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func total(_ title: String, value: String, unit: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value)
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+            Text(unit).font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var trend: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("单价趋势").font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("按\(granularity) · 电量加权").font(.caption).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 16) {
+                legend("优惠前", color: AppPalette.graphite.opacity(0.45))
+                legend("优惠后", color: AppPalette.green)
+            }
+            // Missing buckets are not zero. Give each observed bucket enough
+            // width and scroll rather than squeezing a multi-month chart.
+            if analysis.trend.count > 5 {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    priceChart.frame(width: max(282, CGFloat(analysis.trend.count) * 76 + 34), height: 176)
+                }
+            } else {
+                priceChart.frame(height: 176)
+            }
+            Text("仅展示存在订单的日期；缺少完整数据的区间不绘制柱形，免得误看成 0 元。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if analysis.trend.count > 5 {
+                Label("左右滑动查看其他区间", systemImage: "arrow.left.and.right")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var priceChart: some View {
+        Chart {
+            ForEach(analysis.trend) { bucket in
+                if let gross = bucket.summary.grossCNYPerKWh,
+                   let paid = bucket.summary.paidCNYPerKWh {
+                    BarMark(
+                        x: .value("区间", bucket.periodStart),
+                        y: .value("元/度", gross)
+                    )
+                    .position(by: .value("单价", "优惠前"))
+                    .foregroundStyle(AppPalette.graphite.opacity(0.45))
+                    .cornerRadius(3)
+                    .annotation(position: .top, alignment: .center, spacing: 3) {
+                        Text(rate(gross))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    BarMark(
+                        x: .value("区间", bucket.periodStart),
+                        y: .value("元/度", paid)
+                    )
+                    .position(by: .value("单价", "优惠后"))
+                    .foregroundStyle(AppPalette.green)
+                    .cornerRadius(3)
+                    .annotation(position: .top, alignment: .center, spacing: 3) {
+                        Text(rate(paid))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(AppPalette.green)
+                    }
+                }
+            }
+        }
+        .chartXScale(domain: analysis.trend.map { $0.periodStart })
+        .chartXAxis {
+            AxisMarks(values: .automatic) { tick in
+                AxisValueLabel {
+                    if let key = tick.as(String.self) {
+                        Text(analysis.granularity == "month" ? String(key.prefix(7)) : String(key.suffix(5)))
+                            .font(.caption2)
+                    }
+                }
+            }
+        }
+        .chartYAxis {
+            AxisMarks(position: .leading) { _ in
+                AxisGridLine()
+                AxisValueLabel()
+            }
+        }
+        .chartYScale(domain: 0...chartCeiling)
+        .chartLegend(.hidden)
+    }
+
+    private var chartCeiling: Double {
+        let maxRate = analysis.trend.compactMap { $0.summary.grossCNYPerKWh }.max() ?? 0
+        return max(0.1, maxRate * 1.22)
+    }
+
+    private func legend(_ title: String, color: Color) -> some View {
+        HStack(spacing: 5) {
+            RoundedRectangle(cornerRadius: 3).fill(color).frame(width: 10, height: 10)
+            Text(title).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var coverage: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            let complete = summary.matchedOrderCount == summary.orderCount && analysis.unlinkedRecordCount == 0
+            Label("纳入 \(summary.matchedOrderCount)/\(summary.orderCount) 笔订单",
+                  systemImage: complete ? "checkmark.circle" : "info.circle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(complete ? Color.secondary : Color.orange)
+            if analysis.unlinkedRecordCount > 0 {
+                Text("另有 \(analysis.unlinkedRecordCount) 条未关联订单的记录未参与。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Text("单价 = 同一批已支付、费用可核对的订单金额合计 ÷ 精确换电电量合计。估算电量、不完整费用及未支付订单不计入。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var resultRange: String {
+        let formatter = DateFormatter()
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "yyyy/MM/dd"
+        return "\(formatter.string(from: from)) – \(formatter.string(from: to.addingTimeInterval(-1))) · 北京时间"
+    }
+
+    private func rate(_ value: Double?, digits: Int = 2) -> String {
+        guard let value, value.isFinite, value >= 0 else { return "—" }
+        return String(format: "%.*f", digits, value)
+    }
 }
 
 private extension View {
