@@ -48,7 +48,10 @@ struct VehicleOTAStatus: Codable, Equatable, Sendable {
     let previousVersion: String?
     let downloadPercent: Double?
     let installPercent: Double?
+    let flashProgress: Double?
     let upgradePercent: Double?
+    /// Estimated total installation duration, in seconds (not time remaining).
+    let totalFlashDurationSeconds: Int64?
     let sampleTime: Int64?
 
     enum CodingKeys: String, CodingKey {
@@ -57,7 +60,9 @@ struct VehicleOTAStatus: Codable, Equatable, Sendable {
         case previousVersion = "last_version"
         case downloadPercent = "download_percent"
         case installPercent = "install_percent"
+        case flashProgress = "flash_progress"
         case upgradePercent = "upgrade_percent"
+        case totalFlashDurationSeconds = "total_flash_duration"
         case sampleTime = "sample_time"
     }
 
@@ -78,7 +83,11 @@ struct VehicleOTAStatus: Codable, Equatable, Sendable {
         previousVersion = string(.previousVersion)
         downloadPercent = percent(.downloadPercent)
         installPercent = percent(.installPercent)
+        flashProgress = percent(.flashProgress)
         upgradePercent = percent(.upgradePercent)
+        let duration = (try? c.decode(Int64.self, forKey: .totalFlashDurationSeconds))
+            ?? string(.totalFlashDurationSeconds).flatMap(Int64.init)
+        totalFlashDurationSeconds = duration.flatMap { $0 > 0 ? $0 : nil }
         sampleTime = (try? c.decode(Int64.self, forKey: .sampleTime)) ?? string(.sampleTime).flatMap(Int64.init)
     }
 
@@ -91,21 +100,49 @@ struct VehicleOTAStatus: Codable, Equatable, Sendable {
     var hasData: Bool {
         code != nil || reportedVersion != nil || previousVersion != nil
             || downloadPercent != nil || installPercent != nil || upgradePercent != nil
+            || totalFlashDurationSeconds != nil || flashProgress != nil
     }
 
     var statusTitle: String {
-        // Only code 7 + download_percent is confirmed by observed vehicle data.
-        // Other codes are shown unclassified unless the payload supplies progress.
+        // Code 7 + download_percent is a confirmed download state.
+        // Code 3 + duration appeared with upgrade_preparing=1; code 4
+        // followed with upgrade_preparing=0 and flash_progress present.
+        // Neither is proof of successful installation. Other codes are unclassified.
         if code == 7, let downloadPercent {
             return downloadPercent < 100 ? "正在下载升级包" : "下载完成 · 等待后续状态"
         }
-        if let installPercent, code != 0 {
+        if code == 4, isObservedInstallationPhase {
+            return displayedInstallationPercent == 100 ? "安装进度已达100%" : "正在安装升级"
+        }
+        if let installPercent = displayedInstallationPercent, code != 0 {
             return installPercent < 100 ? "安装进度" : "安装进度已达100%"
         }
+        if code == 3, isObservedInstallationPhase { return "安装准备中" }
         if upgradePercent != nil, code != 0 { return "升级进度" }
         if code == 0 { return "暂无升级进度上报" }
         if code != nil { return "系统升级状态" }
         return "软件版本"
+    }
+
+    var isObservedInstallationPhase: Bool {
+        (code == 3 || code == 4)
+            && (totalFlashDurationSeconds != nil || displayedInstallationPercent != nil)
+    }
+
+    /// Only code 4 was confirmed to provide flash_progress as installation progress.
+    var displayedInstallationPercent: Double? {
+        code == 4 ? (flashProgress ?? installPercent) : installPercent
+    }
+
+    /// Only the observed installation-phase payload supports this interpretation.
+    var estimatedInstallationDurationLabel: String? {
+        guard isObservedInstallationPhase, let seconds = totalFlashDurationSeconds else { return nil }
+        let hours = seconds / 3600
+        let minutes = (seconds % 3600) / 60
+        let remainder = seconds % 60
+        if hours > 0 { return "\(hours) 小时 \(minutes) 分 \(remainder) 秒" }
+        if minutes > 0 { return "\(minutes) 分 \(remainder) 秒" }
+        return "\(remainder) 秒"
     }
 
     func isStale(at now: Date) -> Bool {

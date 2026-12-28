@@ -636,7 +636,7 @@ struct VehicleDetailView: View {
             let tint = stale ? AppPalette.amber : AppPalette.violet
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: "arrow.down.circle.fill")
+                    Image(systemName: ota.isObservedInstallationPhase ? "gearshape.2.fill" : "arrow.down.circle.fill")
                         .font(.title2.weight(.semibold))
                         .foregroundStyle(tint)
                         .frame(width: 42, height: 42)
@@ -678,21 +678,40 @@ struct VehicleDetailView: View {
                 }
 
                 if ota.code != 0 {
-                    if let value = ota.downloadPercent {
-                        otaProgressRow("下载进度", percent: value, tint: tint)
-                    }
-                    if let value = ota.installPercent {
+                    if let value = ota.displayedInstallationPercent {
                         otaProgressRow("安装进度", percent: value, tint: tint)
+                    }
+                    if !ota.isObservedInstallationPhase, let value = ota.downloadPercent {
+                        otaProgressRow("下载进度", percent: value, tint: tint)
                     }
                     if let value = ota.upgradePercent {
                         otaProgressRow("升级进度", percent: value, tint: tint)
                     }
-                    if ota.downloadPercent == nil && ota.installPercent == nil && ota.upgradePercent == nil {
-                        Text("接口尚未上报进度")
+                    if let duration = ota.estimatedInstallationDurationLabel {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Label("预计总耗时", systemImage: "clock")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer(minLength: 0)
+                                Text(duration)
+                                    .font(.title3.weight(.semibold).monospacedDigit())
+                            }
+                            Text("车辆上报的预计总时长，非实时剩余时间。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .foregroundStyle(tint)
+                        .padding(12)
+                        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                        .accessibilityElement(children: .combine)
+                    }
+                    if ota.displayedInstallationPercent == nil && ota.upgradePercent == nil
+                        && (ota.isObservedInstallationPhase || ota.downloadPercent == nil) {
+                        Text(ota.isObservedInstallationPhase ? "接口尚未上报安装进度" : "接口尚未上报进度")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-                    if ota.code == 7 {
+                    if ota.code == 7 || ota.isObservedInstallationPhase {
                         Text("版本已出现在接口中，不代表已经安装。")
                             .font(.caption)
                             .foregroundStyle(.secondary)

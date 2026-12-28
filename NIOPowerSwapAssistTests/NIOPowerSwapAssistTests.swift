@@ -2965,6 +2965,84 @@ struct NIOPowerSwapAssistTests {
         #expect(VehicleAutoRefreshPolicy.liveInterval(hasActiveOrders: false, isCharging: false, isSwapping: false, isWatchingOTA: true) == 15)
     }
 
+    @Test func otaWidgetDecodesObservedInstallPreparationWithoutInventingProgress() throws {
+        let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
+        let client = BackendClient(configuration: config)
+        let normal = """
+        {"result_code":"success","data":{"vehicle_id":"fixture","exterior_status":{"vehicle_state":1},"special_status":{"fota_status":0,"upgrade_preparing":1}}}
+        """
+        let status = try JSONDecoder().decode(NIOVehicleStatusResponse.self, from: Data(normal.utf8))
+        let widgetJSON = """
+        {"result_code":"success","data":{"status":{"vehicle_id":"fixture","fota_status":{
+          "current_version":"example*4.0.0","last_version":"example*3.5.5",
+          "fota_status":3,"total_flash_duration":3294,"sample_time":1798438238000
+        }}}}
+        """
+        let widget = try JSONDecoder().decode(NIOWidgetInfoResponse.self, from: Data(widgetJSON.utf8))
+        let dashboard = try client.makeDashboard(status: status, widget: widget)
+        let ota = try #require(dashboard.otaStatus)
+        #expect(ota.code == 3)
+        #expect(ota.isObservedInstallationPhase)
+        #expect(ota.statusTitle == "安装准备中")
+        #expect(ota.totalFlashDurationSeconds == 3294)
+        #expect(ota.estimatedInstallationDurationLabel == "54 分 54 秒")
+        #expect(ota.downloadPercent == nil)
+        #expect(ota.installPercent == nil)
+        #expect(ota.upgradePercent == nil)
+        #expect(ota.sampledAt == Date(timeIntervalSince1970: 1798438238))
+        #expect(!ota.isStale(at: Date(timeIntervalSince1970: 1798438338)))
+        #expect(ota.isStale(at: Date(timeIntervalSince1970: 1798438638)))
+        let cached = try JSONDecoder().decode(VehicleDashboard.self, from: JSONEncoder().encode(dashboard))
+        #expect(cached.otaStatus == ota)
+    }
+
+    @Test func otaFlashDurationAndInstallPercentValidateIndependently() throws {
+        func decode(_ json: String) throws -> VehicleOTAStatus {
+            try JSONDecoder().decode(VehicleOTAStatus.self, from: Data(json.utf8))
+        }
+        let withProgress = try decode(#"{"fota_status":"3","total_flash_duration":"3294","install_percent":"0","sample_time":"1798438238"}"#)
+        #expect(withProgress.totalFlashDurationSeconds == 3294)
+        #expect(withProgress.installPercent == 0)
+        #expect(withProgress.statusTitle == "安装进度")
+        #expect(withProgress.sampledAt == Date(timeIntervalSince1970: 1798438238))
+        #expect(try decode(#"{"fota_status":3,"total_flash_duration":3600}"#).estimatedInstallationDurationLabel == "1 小时 0 分 0 秒")
+        for duration in ["0", "-1", "null", "true", "\"invalid\"", "12.5", "9223372036854775808"] {
+            let invalid = try decode("{\"fota_status\":3,\"total_flash_duration\":\(duration)}")
+            #expect(invalid.totalFlashDurationSeconds == nil)
+            #expect(invalid.statusTitle == "系统升级状态")
+            #expect(!invalid.isObservedInstallationPhase)
+        }
+        let flashing = try decode(#"{"fota_status":4,"flash_progress":0,"total_flash_duration":3294,"install_percent":2,"download_percent":98}"#)
+        #expect(flashing.statusTitle == "正在安装升级")
+        #expect(flashing.displayedInstallationPercent == 0)
+        #expect(flashing.estimatedInstallationDurationLabel == "54 分 54 秒")
+        let laterFlashing = try decode(#"{"fota_status":4,"flash_progress":"28","total_flash_duration":"3294"}"#)
+        #expect(laterFlashing.displayedInstallationPercent == 28)
+        #expect(laterFlashing.statusTitle == "正在安装升级")
+        #expect(laterFlashing != flashing)
+        let noProgress = try decode(#"{"fota_status":4,"total_flash_duration":3294}"#)
+        #expect(noProgress.statusTitle == "正在安装升级")
+        #expect(noProgress.displayedInstallationPercent == nil)
+        let invalidProgress = try decode(#"{"fota_status":4,"flash_progress":-1,"total_flash_duration":3294}"#)
+        #expect(invalidProgress.displayedInstallationPercent == nil)
+        let excessiveProgress = try decode(#"{"fota_status":4,"flash_progress":101,"total_flash_duration":3294}"#)
+        #expect(excessiveProgress.displayedInstallationPercent == nil)
+        let hundred = try decode(#"{"fota_status":4,"flash_progress":100,"total_flash_duration":3294}"#)
+        #expect(hundred.statusTitle == "安装进度已达100%")
+        let unclassifiedFlash = try decode(#"{"fota_status":99,"flash_progress":20}"#)
+        #expect(unclassifiedFlash.displayedInstallationPercent == nil)
+        #expect(unclassifiedFlash.statusTitle == "系统升级状态")
+        let unknown = try decode(#"{"fota_status":99,"total_flash_duration":3294}"#)
+        #expect(unknown.code == 99)
+        #expect(unknown.totalFlashDurationSeconds == 3294)
+        #expect(unknown.estimatedInstallationDurationLabel == nil)
+        #expect(unknown.statusTitle == "系统升级状态")
+        let missing = try decode(#"{"fota_status":3}"#)
+        #expect(missing.totalFlashDurationSeconds == nil)
+        #expect(missing.estimatedInstallationDurationLabel == nil)
+        #expect(missing.statusTitle == "系统升级状态")
+    }
+
     @MainActor @Test func otaProgressRemainsAvailableWhenNormalVehicleStatusFails() async throws {
         let fixture = try VehicleIdentityFixture(vehicleID: "ota-fixture", displayName: "OTA fixture", imageReply: .httpFailure)
         defer { fixture.cleanUp() }
