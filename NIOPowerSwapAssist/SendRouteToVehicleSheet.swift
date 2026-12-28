@@ -269,7 +269,82 @@ private extension SendRoutePoiInput {
     }
 }
 
-struct SendRouteToVehicleSheet: View {
+private extension View {
+    /// Keep the full-height route layout out of the shadow render pass.
+    func routeSheetCard(cornerRadius: CGFloat, padding: CGFloat) -> some View {
+        self.padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(AppPalette.surface)
+                    .shadow(color: AppPalette.cardShadow, radius: 10, x: 0, y: 4)
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(AppPalette.hairline, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+/// The planner reads only these vehicle fields while rendering. Position
+/// coordinates are read at each picker opening, not published for every GPS tick.
+struct RouteSheetVehicleContext: Equatable {
+    let isConfigured: Bool
+    let vehicleTitle: String
+    let hasVehicleLocation: Bool
+    let vehicleID: String?
+    let baseURLString: String
+    let configurationRevision: UUID
+
+    struct Scope: Equatable {
+        let vehicleID: String?
+        let configurationRevision: UUID
+    }
+
+    var scope: Scope { Scope(vehicleID: vehicleID, configurationRevision: configurationRevision) }
+
+    init(isConfigured: Bool, dashboard: VehicleDashboard?, profile: VehicleProfile?,
+         baseURLString: String, configurationRevision: UUID) {
+        self.isConfigured = isConfigured
+        vehicleTitle = profile?.displayTitle ?? "我的蔚来"
+        hasVehicleLocation = dashboard?.location?.isValid == true
+        vehicleID = dashboard?.vehicleID ?? profile?.vehicleID
+        self.baseURLString = baseURLString
+        self.configurationRevision = configurationRevision
+    }
+}
+
+@MainActor
+private final class RouteSheetVehicleContextModel: ObservableObject {
+    @Published private(set) var context: RouteSheetVehicleContext
+    private var subscription: AnyCancellable?
+
+    init(viewModel: VehicleViewModel) {
+        context = RouteSheetVehicleContext(
+            isConfigured: viewModel.isConfigured, dashboard: viewModel.dashboard,
+            profile: viewModel.vehicleProfile, baseURLString: viewModel.baseURLString,
+            configurationRevision: viewModel.monitorConfigurationRevision
+        )
+        subscription = Publishers.CombineLatest4(
+            viewModel.$isConfigured, viewModel.$dashboard,
+            viewModel.$vehicleProfile, viewModel.$monitorConfigurationRevision
+        )
+        .compactMap { [weak viewModel] configured, dashboard, profile, revision in
+            viewModel.map {
+                RouteSheetVehicleContext(isConfigured: configured, dashboard: dashboard, profile: profile,
+                                         baseURLString: $0.baseURLString, configurationRevision: revision)
+            }
+        }
+        .removeDuplicates()
+        .sink { [weak self] updated in
+            guard let self, self.context != updated else { return }
+            self.context = updated
+        }
+    }
+}
+
+struct SendRouteToVehicleSheet: View, Equatable {
     private enum SendFeedback: Equatable {
         case completed(toast: String, requestID: String?, plannedRoute: PlannedRouteSummary?)
         case resultUnknown(String)
@@ -310,15 +385,18 @@ struct SendRouteToVehicleSheet: View {
     }
 
     @Binding var isPresented: Bool
-    @ObservedObject var viewModel: VehicleViewModel
+    let viewModel: VehicleViewModel
+    let initialDestination: SendRoutePoiInput?
+    @StateObject private var vehicleContext: RouteSheetVehicleContextModel
 
     private let routeStore = SavedRouteStore()
 
     @State private var draft: RouteDraft
-    @State private var enableEnergyPlanning: Bool
+    @State private var enableEnergyPlanning = true
+    @State private var loadedPreferences = false
     @State private var preferredPlanTag: String?
 
-    @State private var savedPresets: [SavedRoutePreset]
+    @State private var savedPresets: [SavedRoutePreset] = []
     @State private var showingSavePresetPrompt = false
     @State private var savePresetName = ""
     @State private var renamingPreset: SavedRoutePreset?
@@ -328,6 +406,7 @@ struct SendRouteToVehicleSheet: View {
     @State private var switchStatus: SendRouteSwitchStatus?
     @State private var isLoadingSwitch = false
     @State private var switchError: String?
+    @State private var switchLoadingScope: RouteSheetVehicleContext.Scope?
 
     @State private var plannedOutcome: PlanRouteOutcome?
     @State private var selectedPlanIndex = 0
@@ -339,8 +418,11 @@ struct SendRouteToVehicleSheet: View {
 
     @State private var nearbyStations: [NearbyStation] = []
     @State private var isLoadingNearbyStations = false
+    @State private var nearbyLoadedScope: RouteSheetVehicleContext.Scope?
+    @State private var nearbyLoadingScope: RouteSheetVehicleContext.Scope?
 
     @State private var pickerTarget: PickerTarget?
+    @State private var pickerSearchAnchor: VehicleCoordinate?
 
     @State private var isSending = false
     @State private var feedback: SendFeedback?
@@ -352,14 +434,17 @@ struct SendRouteToVehicleSheet: View {
         viewModel: VehicleViewModel,
         initialDestination: SendRoutePoiInput? = nil
     ) {
-        let store = SavedRouteStore()
         self._isPresented = isPresented
         self.viewModel = viewModel
+        self.initialDestination = initialDestination
+        self._vehicleContext = StateObject(wrappedValue: RouteSheetVehicleContextModel(viewModel: viewModel))
         self._draft = State(
             initialValue: RouteDraft(destination: initialDestination?.withStationType(.dest))
         )
-        self._enableEnergyPlanning = State(initialValue: store.defaultEnableEnergyPlanning)
-        self._savedPresets = State(initialValue: store.loadPresets())
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.viewModel === rhs.viewModel && lhs.initialDestination == rhs.initialDestination
     }
 
     private var selectedPlan: PlannedRouteOption? {
@@ -374,7 +459,7 @@ struct SendRouteToVehicleSheet: View {
                 AppPalette.canvas.ignoresSafeArea()
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(spacing: 14) {
+                        LazyVStack(spacing: 14) {
                             vehicleStatusStrip
                             if !savedPresets.isEmpty {
                                 savedPresetsCard
@@ -390,8 +475,12 @@ struct SendRouteToVehicleSheet: View {
                     }
                     .onChange(of: favoritePreviewRevision) { _, request in
                         guard request != nil else { return }
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            proxy.scrollTo("route.details", anchor: .top)
+                        Task { @MainActor in
+                            await Task.yield()
+                            guard favoritePreviewRevision == request else { return }
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                proxy.scrollTo("route.details", anchor: .top)
+                            }
                         }
                     }
                 }
@@ -407,12 +496,36 @@ struct SendRouteToVehicleSheet: View {
                 }
             }
             .task {
-                async let switchLoad: Void = loadSwitchStatus()
-                async let nearbyLoad: Void = loadNearbyStationsIfNeeded()
-                _ = await (switchLoad, nearbyLoad)
-                if draft.canPlanOrSend && plannedOutcome == nil {
+                // Preferences are decoded once per presentation, not each
+                // time the presenting vehicle page receives a telemetry event.
+                if !loadedPreferences {
+                    enableEnergyPlanning = routeStore.defaultEnableEnergyPlanning
+                    savedPresets = routeStore.loadPresets()
+                    loadedPreferences = true
+                }
+                // Let the presentation start before network-driven layout changes.
+                do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+                if draft.canPlanOrSend && plannedOutcome == nil && !isPlanningRoute {
                     scheduleRoutePlanPreview()
                 }
+                if switchStatus == nil && switchError == nil {
+                    await loadSwitchStatus()
+                }
+            }
+            .onChange(of: vehicleContext.context.scope) { _, _ in
+                // A changed account/vehicle must not reuse a preview or
+                // confirmation belonging to a different vehicle.
+                nearbyStations = []
+                nearbyLoadedScope = nil
+                if pickerTarget != nil { pickerSearchAnchor = viewModel.dashboard?.location }
+                switchStatus = nil
+                switchError = nil
+                switchLoadingScope = nil
+                isLoadingSwitch = false
+                nearbyLoadingScope = nil
+                isLoadingNearbyStations = false
+                onRouteDraftChanged()
+                Task { await loadSwitchStatus() }
             }
             .onDisappear {
                 planTask?.cancel()
@@ -424,13 +537,17 @@ struct SendRouteToVehicleSheet: View {
                     title: target.title,
                     placeholder: target.searchPlaceholder,
                     viewModel: viewModel,
-                    searchAnchor: viewModel.dashboard?.location,
+                    searchAnchor: pickerSearchAnchor,
                     nearbyStations: nearbyStations,
                     isLoadingNearbyStations: isLoadingNearbyStations,
                     onSelect: { selectedPOI in
                         applySelection(selectedPOI, for: target)
                     }
                 )
+                .task(id: vehicleContext.context.scope) {
+                    do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+                    await loadNearbyStationsIfNeeded()
+                }
             }
             .alert("保存为常用路线", isPresented: $showingSavePresetPrompt) {
                 TextField("路线名称（如：回家、去公司）", text: $savePresetName)
@@ -489,7 +606,7 @@ struct SendRouteToVehicleSheet: View {
                 .background(AppPalette.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(viewModel.vehicleTitle)
+                Text(vehicleContext.context.vehicleTitle)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                 switchStatusLabel
@@ -564,7 +681,7 @@ struct SendRouteToVehicleSheet: View {
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+                LazyHStack(spacing: 10) {
                     ForEach(savedPresets) { preset in
                         savedPresetTile(preset)
                     }
@@ -684,7 +801,7 @@ struct SendRouteToVehicleSheet: View {
             ) {
                 HStack(spacing: 8) {
                     Button {
-                        pickerTarget = .setOrigin
+                        openPicker(.setOrigin)
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
@@ -717,7 +834,7 @@ struct SendRouteToVehicleSheet: View {
                         .background(AppPalette.blue.opacity(0.12), in: Capsule())
                     } else {
                         Button("自定义") {
-                            pickerTarget = .setOrigin
+                            openPicker(.setOrigin)
                         }
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -755,7 +872,7 @@ struct SendRouteToVehicleSheet: View {
                 ) {
                     HStack(spacing: 8) {
                         Button {
-                            pickerTarget = .editWaypoint(index)
+                            openPicker(.editWaypoint(index))
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
@@ -871,7 +988,7 @@ struct SendRouteToVehicleSheet: View {
                     showBottomLine: true
                 ) {
                     Button {
-                        pickerTarget = .addWaypoint
+                        openPicker(.addWaypoint)
                     } label: {
                         HStack(spacing: 6) {
                             Text("添加途经点")
@@ -913,7 +1030,7 @@ struct SendRouteToVehicleSheet: View {
                 if let destination = draft.destination {
                     HStack(spacing: 8) {
                         Button {
-                            pickerTarget = .setDestination
+                            openPicker(.setDestination)
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
@@ -944,7 +1061,7 @@ struct SendRouteToVehicleSheet: View {
                         .buttonStyle(.plain)
 
                         Button("更换") {
-                            pickerTarget = .setDestination
+                            openPicker(.setDestination)
                         }
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(AppPalette.blue)
@@ -966,7 +1083,7 @@ struct SendRouteToVehicleSheet: View {
                     .padding(.vertical, 10)
                 } else {
                     Button {
-                        pickerTarget = .setDestination
+                        openPicker(.setDestination)
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "magnifyingglass")
@@ -1008,17 +1125,21 @@ struct SendRouteToVehicleSheet: View {
                     .lineLimit(2)
                 }
                 Spacer(minLength: 6)
-                Toggle("开启加电补能规划", isOn: $enableEnergyPlanning)
-                    .labelsHidden()
-                    .tint(AppPalette.green)
-                    .onChange(of: enableEnergyPlanning) { _, enabled in
+                Toggle("开启加电补能规划", isOn: Binding(
+                    get: { enableEnergyPlanning },
+                    set: { enabled in
+                        guard enabled != enableEnergyPlanning else { return }
+                        enableEnergyPlanning = enabled
                         routeStore.defaultEnableEnergyPlanning = enabled
                         onEnergyPlanningToggled(enabled)
                     }
+                ))
+                .labelsHidden()
+                .tint(AppPalette.green)
             }
             .padding(.top, 2)
         }
-        .nioCard(cornerRadius: 22, padding: 14)
+        .routeSheetCard(cornerRadius: 22, padding: 14)
     }
 
     private func routeTimelineRow<Icon: View, Content: View>(
@@ -1064,7 +1185,7 @@ struct SendRouteToVehicleSheet: View {
     }
 
     private var originNeedsAttention: Bool {
-        draft.customOrigin == nil && viewModel.dashboard?.location?.isValid != true
+        draft.customOrigin == nil && !vehicleContext.context.hasVehicleLocation
     }
 
     private var originSubtitle: String {
@@ -1072,7 +1193,7 @@ struct SendRouteToVehicleSheet: View {
             return nonEmpty(custom.address)
                 ?? String(format: "%.4f, %.4f", custom.latitude, custom.longitude)
         }
-        if viewModel.dashboard?.location?.isValid == true {
+        if vehicleContext.context.hasVehicleLocation {
             return enableEnergyPlanning
                 ? "后端将自动获取车辆实时定位并规划加电路线"
                 : "后端将自动获取车辆实时定位并生成官方路线（不自动补能）"
@@ -1083,7 +1204,7 @@ struct SendRouteToVehicleSheet: View {
     // MARK: - NIO Energy Map Route Preview Card (with Per-Stop Durations)
 
     private var plannedRouteCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        LazyVStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label(
                     enableEnergyPlanning ? "加电路线预览" : "路线预览（已关闭自动补能）",
@@ -1092,7 +1213,7 @@ struct SendRouteToVehicleSheet: View {
                 .font(.headline)
                 Spacer()
                 Button {
-                    scheduleRoutePlanPreview()
+                    scheduleRoutePlanPreview(debounce: false)
                 } label: {
                     HStack(spacing: 4) {
                         if isPlanningRoute {
@@ -1109,7 +1230,7 @@ struct SendRouteToVehicleSheet: View {
                     .padding(.vertical, 6)
                     .background(AppPalette.blue.opacity(0.12), in: Capsule())
                 }
-                .disabled(isPlanningRoute || !draft.canPlanOrSend || !viewModel.isConfigured)
+                .disabled(isPlanningRoute || !draft.canPlanOrSend || !vehicleContext.context.isConfigured)
             }
 
             if isPlanningRoute {
@@ -1136,7 +1257,7 @@ struct SendRouteToVehicleSheet: View {
                         .foregroundStyle(.secondary)
                     if planErrorCode == "vehicle_position_unavailable" && draft.customOrigin == nil {
                         Button {
-                            pickerTarget = .setOrigin
+                            openPicker(.setOrigin)
                         } label: {
                             Label("手动指定起点", systemImage: "mappin.and.ellipse")
                                 .font(.caption.weight(.semibold))
@@ -1154,7 +1275,7 @@ struct SendRouteToVehicleSheet: View {
             } else if let plans = plannedOutcome?.plans, !plans.isEmpty {
                 if plans.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
+                        LazyHStack(spacing: 8) {
                             ForEach(Array(plans.enumerated()), id: \.element.id) { index, plan in
                                 let isSelected = index == selectedPlanIndex
                                 Button {
@@ -1192,7 +1313,7 @@ struct SendRouteToVehicleSheet: View {
                 }
 
                 if let plan = selectedPlan {
-                    VStack(alignment: .leading, spacing: 10) {
+                    LazyVStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
                             if let tag = nonEmpty(plan.tagDesc) {
                                 Text(tag)
@@ -1245,11 +1366,11 @@ struct SendRouteToVehicleSheet: View {
                         PowerForecastEntry(
                             plan: plan, planRequestID: plannedOutcome?.requestID,
                             planToken: plannedOutcome?.forecastPlanToken,
-                            scope: .init(baseURLString: viewModel.baseURLString,
-                                         vehicleID: viewModel.dashboard?.vehicleID ?? viewModel.vehicleProfile?.vehicleID),
+                            scope: .init(baseURLString: vehicleContext.context.baseURLString,
+                                         vehicleID: vehicleContext.context.vehicleID),
                             fetch: viewModel.fetchDepartureRouteFeatures
                         )
-                        .id(viewModel.monitorConfigurationRevision)
+                        .id(vehicleContext.context.configurationRevision)
                         .disabled(isSending)
 
                         // Prefer rich `card_steps` (includes per-stop charging/swap duration & SOC).
@@ -1292,7 +1413,7 @@ struct SendRouteToVehicleSheet: View {
                 }
             }
         }
-        .nioCard(cornerRadius: 22, padding: 16)
+        .routeSheetCard(cornerRadius: 22, padding: 16)
     }
 
     private func plannedStepRow(_ step: PlannedRouteStep, isFirst: Bool, isLast: Bool) -> some View {
@@ -1475,13 +1596,14 @@ struct SendRouteToVehicleSheet: View {
                 .background(AppPalette.blue, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.98))
-            .disabled(!draft.canPlanOrSend || isSending || isPlanningRoute || !viewModel.isConfigured)
-            .opacity((!draft.canPlanOrSend || isSending || isPlanningRoute || !viewModel.isConfigured) ? 0.45 : 1)
+            .disabled(!draft.canPlanOrSend || isSending || isPlanningRoute || !vehicleContext.context.isConfigured)
+            .opacity((!draft.canPlanOrSend || isSending || isPlanningRoute || !vehicleContext.context.isConfigured) ? 0.45 : 1)
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 12)
-        .background(.ultraThinMaterial)
+        // The previous live backdrop material recomposited as content scrolled.
+        .background(AppPalette.surface)
         .overlay(alignment: .top) {
             Divider()
         }
@@ -1714,6 +1836,11 @@ struct SendRouteToVehicleSheet: View {
         confirmationToken = nil
     }
 
+    private func openPicker(_ target: PickerTarget) {
+        pickerSearchAnchor = viewModel.dashboard?.location
+        pickerTarget = target
+    }
+
     private func applySelection(_ poi: SendRoutePoiInput, for target: PickerTarget) {
         switch target {
         case .setOrigin:
@@ -1743,7 +1870,7 @@ struct SendRouteToVehicleSheet: View {
         }
     }
 
-    private func scheduleRoutePlanPreview() {
+    private func scheduleRoutePlanPreview(debounce: Bool = true) {
         planTask?.cancel()
         planRevision = nil
         isPlanningRoute = false
@@ -1754,6 +1881,9 @@ struct SendRouteToVehicleSheet: View {
         let includeChargeStops = enableEnergyPlanning
         isPlanningRoute = true
         planTask = Task {
+            if debounce {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            }
             await performRoutePlanPreview(pois: pois, includeChargeStops: includeChargeStops, revision: revision)
         }
     }
@@ -1792,32 +1922,49 @@ struct SendRouteToVehicleSheet: View {
     }
 
     private func loadSwitchStatus() async {
-        guard !isLoadingSwitch, viewModel.isConfigured else { return }
+        let scope = vehicleContext.context.scope
+        guard switchLoadingScope != scope, viewModel.isConfigured else { return }
+        switchLoadingScope = scope
         isLoadingSwitch = true
         switchError = nil
-        defer { isLoadingSwitch = false }
+        defer {
+            if switchLoadingScope == scope {
+                switchLoadingScope = nil
+                isLoadingSwitch = false
+            }
+        }
         do {
-            switchStatus = try await viewModel.fetchSendRouteSwitch()
+            let status = try await viewModel.fetchSendRouteSwitch()
+            guard !Task.isCancelled, vehicleContext.context.scope == scope else { return }
+            switchStatus = status
         } catch {
-            if !error.isTaskCancellation {
+            if !error.isTaskCancellation, !Task.isCancelled, vehicleContext.context.scope == scope {
                 switchError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
         }
     }
 
     private func loadNearbyStationsIfNeeded() async {
-        guard nearbyStations.isEmpty,
-              !isLoadingNearbyStations,
+        let scope = vehicleContext.context.scope
+        guard nearbyLoadedScope != scope,
+              nearbyLoadingScope != scope,
               viewModel.isConfigured,
-              let location = viewModel.dashboard?.location,
+              let location = pickerSearchAnchor,
               location.isValid else { return }
+        nearbyLoadingScope = scope
         isLoadingNearbyStations = true
-        defer { isLoadingNearbyStations = false }
+        defer {
+            if nearbyLoadingScope == scope {
+                nearbyLoadingScope = nil
+                isLoadingNearbyStations = false
+            }
+        }
         if let result = try? await viewModel.fetchNearbyStations(
             latitude: location.latitude,
             longitude: location.longitude
-        ) {
+        ), !Task.isCancelled, vehicleContext.context.scope == scope {
             nearbyStations = Array(result.stations.prefix(8))
+            nearbyLoadedScope = scope
         }
     }
 
@@ -1910,10 +2057,65 @@ struct SendRouteToVehicleSheet: View {
 
 // MARK: - Live Autocomplete + NIO Swap Station Dual Location Picker Sheet
 
+enum RouteLocationSearchQuery {
+    static func normalized(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func stationKey(_ value: String, configured: Bool, minimumLength: Int = 2) -> String? {
+        let key = normalized(value)
+        return configured && key.count >= minimumLength ? key : nil
+    }
+
+    static func isCurrent(_ requested: String, current: String) -> Bool {
+        requested == normalized(current)
+    }
+}
+
+/// Tracks the exact keyword of the currently debounced/running/completed
+/// station request. Failed requests may be retried; stale completions cannot
+/// clear a newer request.
+struct RouteStationSearchGate {
+    enum Decision: Equatable {
+        case reuse
+        case clear
+        case start(UUID)
+    }
+
+    private(set) var key: String?
+    private(set) var revision: UUID?
+
+    mutating func begin(_ nextKey: String?) -> Decision {
+        if let nextKey, key == nextKey { return .reuse }
+        key = nextKey
+        guard nextKey != nil else {
+            revision = nil
+            return .clear
+        }
+        let revision = UUID()
+        self.revision = revision
+        return .start(revision)
+    }
+
+    func isCurrent(_ revision: UUID) -> Bool { self.revision == revision }
+
+    mutating func allowRetry(for revision: UUID) {
+        guard isCurrent(revision) else { return }
+        key = nil
+        self.revision = nil
+    }
+
+    mutating func cancel() {
+        key = nil
+        revision = nil
+    }
+}
+
 @MainActor
 private final class RouteSearchCompleterModel: NSObject, ObservableObject, MKLocalSearchCompleterDelegate {
     @Published var completions: [MKLocalSearchCompletion] = []
     private let completer = MKLocalSearchCompleter()
+    private var requestedQuery = ""
 
     override init() {
         super.init()
@@ -1930,33 +2132,37 @@ private final class RouteSearchCompleterModel: NSObject, ObservableObject, MKLoc
     }
 
     func updateQuery(_ query: String) {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            completer.cancel()
-            completions = []
-        } else {
-            completer.queryFragment = trimmed
-        }
+        let trimmed = RouteLocationSearchQuery.normalized(query)
+        guard trimmed != requestedQuery else { return }
+        requestedQuery = trimmed
+        completer.cancel()
+        if !completions.isEmpty { completions = [] }
+        if !trimmed.isEmpty { completer.queryFragment = trimmed }
     }
 
     nonisolated func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
         let results = completer.results
+        let query = completer.queryFragment
         Task { @MainActor in
+            guard !self.requestedQuery.isEmpty, self.requestedQuery == query else { return }
             self.completions = results
         }
     }
 
     nonisolated func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: Error) {
+        let query = completer.queryFragment
         Task { @MainActor in
+            guard self.requestedQuery == query, !self.completions.isEmpty else { return }
             self.completions = []
         }
     }
+
 }
 
 private struct RouteLocationPickerSheet: View {
     let title: String
     let placeholder: String
-    @ObservedObject var viewModel: VehicleViewModel
+    let viewModel: VehicleViewModel
     let searchAnchor: VehicleCoordinate?
     let nearbyStations: [NearbyStation]
     let isLoadingNearbyStations: Bool
@@ -1973,6 +2179,11 @@ private struct RouteLocationPickerSheet: View {
     @State private var isSearchingStations = false
     @State private var searchError: String?
     @State private var stationSearchTask: Task<Void, Never>?
+    @State private var stationGate = RouteStationSearchGate()
+    @State private var completerTask: Task<Void, Never>?
+    @State private var directSearchTask: Task<Void, Never>?
+    @State private var directSearchRevision: UUID?
+    @State private var activeMapSearch: MKLocalSearch?
 
     var body: some View {
         NavigationStack {
@@ -1986,21 +2197,14 @@ private struct RouteLocationPickerSheet: View {
                             .textFieldStyle(.plain)
                             .focused($isSearchFocused)
                             .submitLabel(.search)
-                            .onSubmit { Task { await performDirectSearch() } }
-                            .onChange(of: query) { _, newValue in
-                                searchError = nil
-                                directResults = []
-                                completerModel.updateQuery(newValue)
-                                scheduleSwapStationSearch(for: newValue)
+                            .onSubmit { startDirectSearch() }
+                            .onChange(of: query) { oldValue, newValue in
+                                guard RouteLocationSearchQuery.normalized(oldValue) != RouteLocationSearchQuery.normalized(newValue) else { return }
+                                resetSearchForQuery(newValue)
                             }
                         if !query.isEmpty {
                             Button {
                                 query = ""
-                                directResults = []
-                                matchedSwapStations = []
-                                searchError = nil
-                                stationSearchTask?.cancel()
-                                completerModel.updateQuery("")
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
@@ -2014,7 +2218,7 @@ private struct RouteLocationPickerSheet: View {
 
                     if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Button("搜索") {
-                            Task { await performDirectSearch() }
+                            startDirectSearch()
                         }
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(AppPalette.blue)
@@ -2120,7 +2324,7 @@ private struct RouteLocationPickerSheet: View {
                         Section("地图联想建议") {
                             ForEach(Array(completerModel.completions.prefix(10).enumerated()), id: \.offset) { _, completion in
                                 Button {
-                                    Task { await resolveCompletion(completion) }
+                                    startCompletionResolution(completion)
                                 } label: {
                                     HStack(spacing: 10) {
                                         Image(systemName: "magnifyingglass")
@@ -2202,47 +2406,120 @@ private struct RouteLocationPickerSheet: View {
             }
             .onAppear {
                 completerModel.updateRegion(around: searchAnchor)
+            }
+            .task {
+                // Avoid animating the keyboard and nested sheet in the same frame.
+                do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+                guard !Task.isCancelled else { return }
                 isSearchFocused = true
             }
             .onDisappear {
-                stationSearchTask?.cancel()
+                cancelSearchWork()
             }
         }
     }
 
-    private func scheduleSwapStationSearch(for rawQuery: String) {
+    private func cancelSearchWork() {
         stationSearchTask?.cancel()
-        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2, viewModel.isConfigured else {
-            matchedSwapStations = []
-            isSearchingStations = false
-            return
-        }
-        stationSearchTask = Task {
-            try? await Task.sleep(for: .milliseconds(320))
-            guard !Task.isCancelled else { return }
-            await searchSwapStations(trimmed)
-        }
+        stationSearchTask = nil
+        stationGate.cancel()
+        completerTask?.cancel()
+        completerTask = nil
+        completerModel.updateQuery("")
+        cancelDirectSearch()
+        isSearchingStations = false
     }
 
-    private func searchSwapStations(_ trimmed: String) async {
-        guard viewModel.isConfigured else { return }
-        isSearchingStations = true
-        defer { isSearchingStations = false }
-        if let results = try? await viewModel.searchSwapStations(name: trimmed), !Task.isCancelled {
-            matchedSwapStations = results.filter(\.hasValidCoordinates)
+    private func cancelDirectSearch() {
+        directSearchRevision = nil
+        directSearchTask?.cancel()
+        directSearchTask = nil
+        activeMapSearch?.cancel()
+        activeMapSearch = nil
+        isSearching = false
+    }
+
+    private func resetSearchForQuery(_ raw: String) {
+        let trimmed = RouteLocationSearchQuery.normalized(raw)
+        searchError = nil
+        directResults = []
+        cancelDirectSearch()
+        completerTask?.cancel()
+        completerModel.updateQuery("")
+        if !trimmed.isEmpty {
+            completerTask = Task {
+                do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+                guard !Task.isCancelled, RouteLocationSearchQuery.isCurrent(trimmed, current: query) else { return }
+                completerModel.updateQuery(trimmed)
+            }
         }
+        _ = stationSearch(for: raw, debounce: true)
+    }
+
+    /// A typed query and a subsequent explicit Search share one station
+    /// request, including an in-flight/debounced request or a successful result.
+    @discardableResult
+    private func stationSearch(for rawQuery: String, debounce: Bool) -> Task<Void, Never>? {
+        let key = RouteLocationSearchQuery.stationKey(rawQuery, configured: viewModel.isConfigured,
+                                                       minimumLength: debounce ? 2 : 1)
+        let decision = stationGate.begin(key)
+        if decision == .reuse { return stationSearchTask }
+
+        stationSearchTask?.cancel()
+        stationSearchTask = nil
+        matchedSwapStations = []
+        isSearchingStations = false
+        guard let key, case .start(let revision) = decision else { return nil }
+
+        let task = Task {
+            if debounce {
+                do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
+            }
+            guard !Task.isCancelled, stationGate.isCurrent(revision),
+                  RouteLocationSearchQuery.isCurrent(key, current: query) else { return }
+            isSearchingStations = true
+            defer {
+                if stationGate.isCurrent(revision) { isSearchingStations = false }
+            }
+            do {
+                let results = try await viewModel.searchSwapStations(name: key)
+                guard !Task.isCancelled, stationGate.isCurrent(revision),
+                      RouteLocationSearchQuery.isCurrent(key, current: query) else { return }
+                matchedSwapStations = results.filter(\.hasValidCoordinates)
+            } catch {
+                guard !Task.isCancelled, stationGate.isCurrent(revision) else { return }
+                // Explicit Search can retry a failed request for the same key.
+                isSearchingStations = false
+                stationGate.allowRetry(for: revision)
+            }
+        }
+        stationSearchTask = task
+        return task
+    }
+
+    private func startDirectSearch() {
+        guard !isSearching, directSearchTask == nil,
+              !RouteLocationSearchQuery.normalized(query).isEmpty else { return }
+        directSearchTask = Task { await performDirectSearch() }
     }
 
     private func performDirectSearch() async {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isSearching else { return }
+        let trimmed = RouteLocationSearchQuery.normalized(query)
+        guard !Task.isCancelled, !trimmed.isEmpty, !isSearching else { return }
+        let revision = UUID()
+        directSearchRevision = revision
         isSearching = true
         searchError = nil
-        stationSearchTask?.cancel()
-        defer { isSearching = false }
+        defer {
+            if directSearchRevision == revision {
+                isSearching = false
+                activeMapSearch = nil
+                directSearchTask = nil
+            }
+        }
 
-        async let stationTask: Void = searchSwapStations(trimmed)
+        // Do not cancel/restart an existing NIO request for this exact query.
+        let stationTask = stationSearch(for: trimmed, debounce: false)
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = trimmed
         if let searchAnchor, searchAnchor.isValid {
@@ -2251,35 +2528,61 @@ private struct RouteLocationPickerSheet: View {
                 span: MKCoordinateSpan(latitudeDelta: 0.6, longitudeDelta: 0.6)
             )
         }
+        let search = MKLocalSearch(request: request)
+        activeMapSearch = search
         do {
-            let response = try await MKLocalSearch(request: request).start()
-            _ = await stationTask
+            let response = try await search.start()
+            await stationTask?.value
+            guard !Task.isCancelled, directSearchRevision == revision,
+                  RouteLocationSearchQuery.isCurrent(trimmed, current: query) else { return }
             directResults = response.mapItems
             if response.mapItems.isEmpty && matchedSwapStations.isEmpty {
                 searchError = "未找到匹配地点或换电站，请尝试更具体的关键词。"
             }
         } catch {
-            _ = await stationTask
+            await stationTask?.value
+            guard !Task.isCancelled, directSearchRevision == revision,
+                  RouteLocationSearchQuery.isCurrent(trimmed, current: query) else { return }
             if matchedSwapStations.isEmpty {
                 searchError = "地点搜索失败，请稍后重试。"
             }
         }
     }
 
+    private func startCompletionResolution(_ completion: MKLocalSearchCompletion) {
+        guard !isSearching, directSearchTask == nil else { return }
+        directSearchTask = Task { await resolveCompletion(completion) }
+    }
+
     private func resolveCompletion(_ completion: MKLocalSearchCompletion) async {
-        guard !isSearching else { return }
+        guard !Task.isCancelled, !isSearching else { return }
+        let trimmed = RouteLocationSearchQuery.normalized(query)
+        let revision = UUID()
+        directSearchRevision = revision
         isSearching = true
         searchError = nil
-        defer { isSearching = false }
+        defer {
+            if directSearchRevision == revision {
+                isSearching = false
+                activeMapSearch = nil
+                directSearchTask = nil
+            }
+        }
         let request = MKLocalSearch.Request(completion: completion)
+        let search = MKLocalSearch(request: request)
+        activeMapSearch = search
         do {
-            let response = try await MKLocalSearch(request: request).start()
+            let response = try await search.start()
+            guard !Task.isCancelled, directSearchRevision == revision,
+                  RouteLocationSearchQuery.isCurrent(trimmed, current: query) else { return }
             if let first = response.mapItems.first {
                 selectMapItem(first)
             } else {
                 searchError = "未能解析该地点坐标，请换一个结果试试。"
             }
         } catch {
+            guard !Task.isCancelled, directSearchRevision == revision,
+                  RouteLocationSearchQuery.isCurrent(trimmed, current: query) else { return }
             searchError = "解析地点失败，请稍后重试。"
         }
     }

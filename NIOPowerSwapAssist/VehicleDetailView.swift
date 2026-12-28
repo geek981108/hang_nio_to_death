@@ -99,6 +99,9 @@ struct VehicleDetailView: View {
                     if let activeOrder = viewModel.activeServiceOrders.first {
                         activeOrderHomeCard(activeOrder)
                     }
+                    if viewModel.isConfigured {
+                        routePlanningEntry
+                    }
                     metricsGrid(dashboard)
                     if let details = dashboard.liveDetails {
                         VehicleLiveDetailsCard(
@@ -278,6 +281,7 @@ struct VehicleDetailView: View {
                 isPresented: $showingSendRouteSheet,
                 viewModel: viewModel
             )
+            .equatable()
         }
         .sheet(isPresented: $showingSpecialStatusDetail) {
             if let dashboard = viewModel.dashboard, dashboard.hasActiveSpecialStatus {
@@ -1601,26 +1605,47 @@ extension VehicleDetailView {
         .accessibilityHint(canControlClimate ? "轻点打开空调控制，长按直接开启 22 度空调" : "")
     }
 
+    /// Opening this entry only shows the planner. Sending still requires the
+    /// separate bottom action and the existing upstream confirmation flow.
+    private var routePlanningEntry: some View {
+        Button {
+            quickControlHapticCount += 1
+            showingSendRouteSheet = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(AppPalette.blue)
+                    .frame(width: 46, height: 46)
+                    .background(AppPalette.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("路线规划")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Text("选目的地 · 预估耗电 · 发到车机")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AppPalette.blue)
+            }
+            .nioCard(cornerRadius: 22, padding: 16)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.98))
+        .accessibilityIdentifier("vehicle.routePlanner.open")
+        .accessibilityHint("先打开预览，不会立即发送到车机")
+    }
+
     private func locationSection(_ dashboard: VehicleDashboard) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("车辆位置", systemImage: "location.fill")
                     .font(.headline)
                 Spacer()
-                if viewModel.isConfigured {
-                    Button {
-                        quickControlHapticCount += 1
-                        showingSendRouteSheet = true
-                    } label: {
-                        Label("发目的地到车机", systemImage: "paperplane.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(AppPalette.blue)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(AppPalette.blue.opacity(0.11), in: Capsule())
-                    }
-                    .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
-                }
                 if let coordinate = currentCoordinate {
                     Button("地图打开") { openInMaps(coordinate) }
                         .font(.subheadline.weight(.semibold))

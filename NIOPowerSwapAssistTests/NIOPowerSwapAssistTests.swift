@@ -2777,6 +2777,63 @@ struct NIOPowerSwapAssistTests {
         #expect(outcome.plannedRoute?.chargeStationNames == ["京沪高速廊坊换电站"])
     }
 
+    @Test func routeSheetProjectionIgnoresUnrelatedVehicleRefreshes() {
+        let revision = UUID()
+        let endpoint = "https://fixture.invalid"
+        func dashboard(vehicleID: String = "fixture", soc: Double, location: VehicleCoordinate?, update: Double) -> VehicleDashboard {
+            VehicleDashboard(vehicleID: vehicleID, isConnected: true, stateCode: 2, mileage: 100, isSwapping: false,
+                             stateOfCharge: soc, remainingRange: 300, remainingActualRange: 280,
+                             chargeStateCode: 0, chargingCurrent: nil, chargingPower: nil, chargingVoltage: nil,
+                             chargeLimitPercent: nil, batterySampledAt: Date(timeIntervalSince1970: update),
+                             lockStatusCode: 1, location: location, locationSampledAt: Date(timeIntervalSince1970: update),
+                             insideTemperature: 19, outsideTemperature: 5, updatedAt: Date(timeIntervalSince1970: update))
+        }
+        let first = dashboard(soc: 80, location: .init(latitude: 31, longitude: 121), update: 100)
+        let unrelated = dashboard(soc: 79, location: .init(latitude: 31.001, longitude: 121), update: 200)
+        let unavailable = dashboard(soc: 79, location: nil, update: 300)
+        func context(_ value: VehicleDashboard, configured: Bool = true, configuration: UUID = revision) -> RouteSheetVehicleContext {
+            RouteSheetVehicleContext(isConfigured: configured, dashboard: value, profile: nil,
+                                     baseURLString: endpoint, configurationRevision: configuration)
+        }
+        #expect(context(first) == context(unrelated))
+        #expect(context(first) != context(unavailable))
+        #expect(context(first) != context(first, configured: false))
+        #expect(context(first).scope != context(first, configuration: UUID()).scope)
+        #expect(context(first).scope != context(dashboard(vehicleID: "other", soc: 80, location: first.location, update: 100)).scope)
+        #expect(context(first).scope == context(unrelated).scope)
+    }
+
+    @Test func routePickerDebounceAndExplicitSearchShareKeywordRequests() throws {
+        #expect(RouteLocationSearchQuery.stationKey("  天津  ", configured: true) == "天津")
+        #expect(RouteLocationSearchQuery.stationKey("津", configured: true) == nil)
+        #expect(RouteLocationSearchQuery.stationKey("津", configured: true, minimumLength: 1) == "津")
+        #expect(RouteLocationSearchQuery.stationKey("天津", configured: false) == nil)
+        #expect(RouteLocationSearchQuery.isCurrent("天津", current: " 天津 "))
+        #expect(!RouteLocationSearchQuery.isCurrent("天津", current: "北京"))
+
+        var gate = RouteStationSearchGate()
+        guard case .start(let first) = gate.begin("天津") else {
+            Issue.record("first keyword must start a request"); return
+        }
+        #expect(gate.begin("天津") == .reuse)
+        guard case .start(let second) = gate.begin("北京") else {
+            Issue.record("changed keyword must start a request"); return
+        }
+        #expect(!gate.isCurrent(first))
+        #expect(gate.isCurrent(second))
+        gate.allowRetry(for: first)
+        #expect(gate.begin("北京") == .reuse)
+        gate.allowRetry(for: second)
+        guard case .start(let retry) = gate.begin("北京") else {
+            Issue.record("failed keyword must allow explicit retry"); return
+        }
+        #expect(gate.isCurrent(retry))
+        #expect(gate.begin(nil) == .clear)
+        #expect(!gate.isCurrent(retry))
+        gate.cancel()
+        #expect(gate.key == nil)
+    }
+
     @Test func routeDraftManagesWaypointsOriginAndOrderingWithoutOverwritingDestination() {
         let origin = SendRoutePoiInput(name: "家", latitude: 39.01, longitude: 117.70)
         let wp1 = SendRoutePoiInput(name: "廊坊服务区", latitude: 39.50, longitude: 116.80)
