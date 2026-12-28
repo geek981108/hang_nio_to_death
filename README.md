@@ -82,6 +82,12 @@ Android 原生客户端位于 [`android/`](android/README.md)，使用 Jetpack C
 - **系统原生拓展**
   - 桌面小组件、锁屏组件、iOS 控制中心车控开关与 Siri 语音捷径（查站内电池/远程车控）
 
+### 车辆 OTA 升级进度
+
+车辆更新过程中，打开「车辆」页即可看到升级状态和升级包下载进度，不必反复进入官方 App。下图为 ET5T 从 Banyan 3.5.5 更新到 4.0.0 时的真机截图，车端上报的下载进度为 **54%**。应用会标明车辆采样时间，避免把过期进度或已出现的目标版本误认为更新已完成。
+
+<img src="docs/vehicle-ota-download.jpg" width="320" alt="ET5T 真机页面：Banyan 4.0.0 OTA 下载进度 54%">
+
 ### 实时活动与灵动岛
 
 支持 iOS Live Activities 与 Dynamic Island，不用打开 App 也能实时盯住充电进度和换电排队状态：
