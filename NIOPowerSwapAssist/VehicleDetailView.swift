@@ -981,11 +981,6 @@ extension VehicleDetailView {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-                    if ota.code == 7 || ota.isObservedInstallationPhase {
-                        Text("版本已出现在接口中，不代表已经安装。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
                 }
 
                 HStack(alignment: .top, spacing: 6) {
