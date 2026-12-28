@@ -1204,6 +1204,9 @@
             ],
             "description": "总量为零时为 null。"
           },
+          "swap_price_analysis": {
+            "$ref": "#/components/schemas/SwapPriceAnalysis"
+          },
           "swap_service_fee_cny_known": {
             "description": "已知换电服务费，元。",
             "type": "number"
@@ -1234,6 +1237,7 @@
           "fee_breakdown_covered_count",
           "paid_amount_covered_count",
           "swap_energy_kwh_known",
+          "swap_price_analysis",
           "swap_energy_covered_count",
           "charging_energy_kwh_estimated",
           "charging_energy_kwh_from_power",
@@ -5189,6 +5193,141 @@
         ],
         "type": "object"
       },
+      "SwapPriceAnalysis": {
+        "description": "换电单价和趋势；相同订单的金额和电量配对后汇总，缺失值不作为零元。",
+        "properties": {
+          "granularity": {
+            "enum": [
+              "day",
+              "week",
+              "month"
+            ],
+            "type": "string"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/SwapPriceSummary"
+          },
+          "timezone": {
+            "enum": [
+              "Asia/Shanghai"
+            ],
+            "type": "string"
+          },
+          "trend": {
+            "description": "按时间排序；无订单日期不返回，未匹配订单的单价为 null。",
+            "items": {
+              "$ref": "#/components/schemas/SwapPriceBucket"
+            },
+            "type": "array"
+          },
+          "unlinked_record_count": {
+            "description": "没有订单号的已确认记录数，不参与单价。",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "summary",
+          "granularity",
+          "timezone",
+          "trend",
+          "unlinked_record_count"
+        ],
+        "type": "object"
+      },
+      "SwapPriceBucket": {
+        "description": "按北京时间开始的自然日、周一或自然月汇总，仅包含查询区间内订单。",
+        "properties": {
+          "period_start": {
+            "format": "date",
+            "type": "string"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/SwapPriceSummary"
+          }
+        },
+        "required": [
+          "period_start",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "SwapPriceSummary": {
+        "description": "同一批已支付、明细可核对、具有正数精确换电电量的订单；未匹配记录不计入任何金额或电量。",
+        "properties": {
+          "coupon_cny": {
+            "description": "匹配订单优惠券减免额合计。",
+            "type": "number"
+          },
+          "energy_kwh": {
+            "description": "匹配订单精确换电电量合计。",
+            "type": "number"
+          },
+          "gross_cny": {
+            "description": "匹配订单优惠前电费与服务费合计。",
+            "type": "number"
+          },
+          "gross_cny_per_kwh": {
+            "anyOf": [
+              {
+                "description": "优惠前金额合计 / 精确电量合计。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "无匹配订单时为 null。"
+          },
+          "matched_order_count": {
+            "description": "具备可比较费用及电量的订单数。",
+            "type": "integer"
+          },
+          "order_count": {
+            "description": "区间唯一已确认订单数。",
+            "type": "integer"
+          },
+          "paid_cny": {
+            "description": "匹配订单实付金额合计。",
+            "type": "number"
+          },
+          "paid_cny_per_kwh": {
+            "anyOf": [
+              {
+                "description": "实付金额合计 / 精确电量合计。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "无匹配订单时为 null；全额券抵扣可为 0。"
+          },
+          "saved_cny_per_kwh": {
+            "anyOf": [
+              {
+                "description": "优惠券减免额合计 / 精确电量合计。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "无匹配订单时为 null。"
+          }
+        },
+        "required": [
+          "order_count",
+          "matched_order_count",
+          "energy_kwh",
+          "gross_cny",
+          "paid_cny",
+          "coupon_cny",
+          "gross_cny_per_kwh",
+          "paid_cny_per_kwh",
+          "saved_cny_per_kwh"
+        ],
+        "type": "object"
+      },
       "SwapStation": {
         "description": "由订单观察建立的本地站点目录项。",
         "properties": {
@@ -7214,7 +7353,7 @@
     },
     "/api/v1/energy/stats": {
       "get": {
-        "description": "按 [from,to) 统计已确认换电；当月换电次数按北京时间自然月单独统计。费用和换电电量仅汇总已知数据并附覆盖条数；充电电量优先由相邻功率采样积分，缺功率时用最近一次换上电池容量乘 SOC 增量估算；超过 15 分钟的采样间隔不推算。",
+        "description": "按 [from,to) 统计已确认换电；当月换电次数按北京时间自然月单独统计。费用和换电电量仅汇总已知数据并附覆盖条数；单价使用同一批费用可核实、已支付且具有精确电量的订单作电量加权比较，趋势按北京时间分组；充电电量优先由相邻功率采样积分，缺功率时用最近一次换上电池容量乘 SOC 增量估算；超过 15 分钟的采样间隔不推算。",
         "operationId": "energyStats",
         "parameters": [
           {

@@ -3409,11 +3409,27 @@ mod tests {
             station_key: Some("station".to_owned()),
             station_name: Some("Station".to_owned()),
             station_address: None,
-            order_status_name: None,
-            price_amount: None,
-            price_currency: None,
+            order_status_name: Some("换电已完成，已支付".into()),
+            price_amount: Some(30.0),
+            price_currency: Some("CNY".into()),
             price_description: None,
-            payment_items: vec![],
+            payment_items: vec![
+                crate::models::SwapPaymentItem {
+                    name: "电费".into(),
+                    amount: 25.0,
+                    payment_type: None,
+                },
+                crate::models::SwapPaymentItem {
+                    name: "服务费".into(),
+                    amount: 15.0,
+                    payment_type: None,
+                },
+                crate::models::SwapPaymentItem {
+                    name: "服务费10元优惠券".into(),
+                    amount: -10.0,
+                    payment_type: None,
+                },
+            ],
             energy_kwh: Some(42.5),
             outgoing_battery: None,
             incoming_battery: None,
@@ -3435,6 +3451,28 @@ mod tests {
         assert_eq!(list_response.status(), StatusCode::OK);
         let list_body: serde_json::Value = test::read_body_json(list_response).await;
         assert_eq!(list_body["items"].as_array().map(Vec::len), Some(1));
+
+        let url = "/api/v1/energy/stats?from=2026-10-09T00%3A00%3A00Z&to=2026-10-10T00%3A00%3A00Z";
+        let unauthorized = test::TestRequest::get().uri(url).to_request();
+        assert_eq!(
+            test::call_service(&app, unauthorized).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let request = test::TestRequest::get()
+            .uri(url)
+            .insert_header((AUTHORIZATION, "Bearer test-key"))
+            .to_request();
+        let response = test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let stats: serde_json::Value = test::read_body_json(response).await;
+        let prices = &stats["swap_price_analysis"];
+        assert_eq!(prices["summary"]["matched_order_count"], 1);
+        assert_eq!(prices["summary"]["energy_kwh"], 42.5);
+        assert_eq!(prices["summary"]["gross_cny"], 40.0);
+        assert_eq!(prices["summary"]["paid_cny"], 30.0);
+        assert_eq!(prices["summary"]["gross_cny_per_kwh"], 0.9412);
+        assert_eq!(prices["summary"]["paid_cny_per_kwh"], 0.7059);
+        assert_eq!(prices["trend"][0]["period_start"], "2026-10-09");
     }
 
     #[actix_web::test]

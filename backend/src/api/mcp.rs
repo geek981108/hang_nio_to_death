@@ -57,7 +57,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "nio_energy_stats",
-        description: "Aggregate swap costs, counts and swap/charge energy in a UTC interval. Query requires ISO-8601 from and to.",
+        description: "Aggregate swap costs, counts and swap/charge energy in a UTC interval, including matched-order energy-weighted before/after coupon unit prices and time trends (Asia/Shanghai). Query requires ISO-8601 from and to.",
         method: "GET",
         path: "/api/v1/energy/stats",
         query_keys: &["from", "to"],

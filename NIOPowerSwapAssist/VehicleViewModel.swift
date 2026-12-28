@@ -511,6 +511,7 @@ final class VehicleViewModel: ObservableObject {
     private var vehicleImageETag: String?
     private var vehicleImageVehicleID: String?
     private var settingsRevision = UUID()
+    private var energyStatsRequestID = UUID()
     private var refreshToken = UUID()
     private var activeRefreshTask: Task<Void, Never>?
     private var lastArchiveRefreshAt: Date?
@@ -694,6 +695,8 @@ final class VehicleViewModel: ObservableObject {
             activeServiceOrders = []
             trips = []
             energyStats = nil
+            energyStatsRequestID = UUID()
+            isLoadingEnergyStats = false
             availableCoupons = []
             availableCouponCount = 0
             totalCouponQuantity = nil
@@ -2020,19 +2023,22 @@ final class VehicleViewModel: ObservableObject {
         #if DEBUG
         if isDesignPreview { return }
         #endif
-        guard to > from, !isLoadingEnergyStats else { return }
+        guard to > from else { return }
         guard let configuration = try? settingsStore.configuration() else {
             energyStatsErrorMessage = "请先配置后端地址与 API Key。"
             return
         }
         let revision = settingsRevision
+        let requestID = UUID()
+        energyStatsRequestID = requestID
         isLoadingEnergyStats = true
+        energyStats = nil
         energyStatsErrorMessage = nil
-        defer { isLoadingEnergyStats = false }
+        defer { if energyStatsRequestID == requestID { isLoadingEnergyStats = false } }
         let result = await captureVehicleRequest {
             try await self.client(for: configuration).fetchEnergyStats(from: from, to: to)
         }
-        guard revision == settingsRevision, !Task.isCancelled else { return }
+        guard revision == settingsRevision, requestID == energyStatsRequestID, !Task.isCancelled else { return }
         switch result {
         case .success(let stats):
             energyStats = stats
