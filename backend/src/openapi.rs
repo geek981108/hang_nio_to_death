@@ -3037,6 +3037,171 @@ fn schemas() -> Value {
         ),
     );
     add(
+        "VehicleJourneyMetrics",
+        object(
+            "行程详情原始指标。缺失、无效及负值哨兵保留为 null；不推断单位或含义。能量回收比例 reg_eng_pct 不作为互斥耗能占比。",
+            &[
+                (
+                    "dri_eng_pct",
+                    opt(number("上游原始数值。"), "上游 dri_eng_pct；未提供则为空。"),
+                ),
+                (
+                    "adas_eng_pct",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 adas_eng_pct；未提供则为空。",
+                    ),
+                ),
+                (
+                    "hv_ass_eng_pct",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 hv_ass_eng_pct；未提供则为空。",
+                    ),
+                ),
+                (
+                    "hvh_eng_pct",
+                    opt(number("上游原始数值。"), "上游 hvh_eng_pct；未提供则为空。"),
+                ),
+                (
+                    "lv_ass_eng_pct",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 lv_ass_eng_pct；未提供则为空。",
+                    ),
+                ),
+                (
+                    "reg_eng_pct",
+                    opt(number("上游原始数值。"), "上游 reg_eng_pct；未提供则为空。"),
+                ),
+                (
+                    "start_dump_energy",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 start_dump_energy；未提供则为空。",
+                    ),
+                ),
+                (
+                    "end_dump_energy",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 end_dump_energy；未提供则为空。",
+                    ),
+                ),
+                (
+                    "start_soc",
+                    opt(number("上游原始数值。"), "上游 start_soc；未提供则为空。"),
+                ),
+                (
+                    "end_soc",
+                    opt(number("上游原始数值。"), "上游 end_soc；未提供则为空。"),
+                ),
+                (
+                    "start_remaining_range",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 start_remaining_range；未提供则为空。",
+                    ),
+                ),
+                (
+                    "end_remaining_range",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 end_remaining_range；未提供则为空。",
+                    ),
+                ),
+                (
+                    "trip_average_drive_consum",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 trip_average_drive_consum；未提供则为空。",
+                    ),
+                ),
+                (
+                    "nop_duration",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_duration；未提供则为空。",
+                    ),
+                ),
+                (
+                    "np_duration",
+                    opt(number("上游原始数值。"), "上游 np_duration；未提供则为空。"),
+                ),
+                (
+                    "nop_odometer",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_odometer；未提供则为空。",
+                    ),
+                ),
+                (
+                    "np_odometer",
+                    opt(number("上游原始数值。"), "上游 np_odometer；未提供则为空。"),
+                ),
+                (
+                    "nop_mileage",
+                    opt(number("上游原始数值。"), "上游 nop_mileage；未提供则为空。"),
+                ),
+                (
+                    "np_mileage",
+                    opt(number("上游原始数值。"), "上游 np_mileage；未提供则为空。"),
+                ),
+                (
+                    "nop_freeway_duration",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_freeway_duration；未提供则为空。",
+                    ),
+                ),
+                (
+                    "nop_freeway_odometer",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_freeway_odometer；未提供则为空。",
+                    ),
+                ),
+                (
+                    "nop_urban_duration",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_urban_duration；未提供则为空。",
+                    ),
+                ),
+                (
+                    "nop_urban_odometer",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_urban_odometer；未提供则为空。",
+                    ),
+                ),
+                (
+                    "nop_touch_trip_count",
+                    opt(
+                        number("上游原始数值。"),
+                        "上游 nop_touch_trip_count；未提供则为空。",
+                    ),
+                ),
+                (
+                    "zero_hard_brake",
+                    json!({"anyOf":[{"type":"boolean"},{"type":"number"},{"type":"string"},{"type":"null"}],"description":"上游原始标记/代码。"}),
+                ),
+                (
+                    "zero_touch",
+                    json!({"anyOf":[{"type":"boolean"},{"type":"number"},{"type":"string"},{"type":"null"}],"description":"上游原始标记/代码。"}),
+                ),
+                (
+                    "weather_code",
+                    opt(
+                        text("上游天气代码。"),
+                        "上游 entertainment.weather.code；未提供则为空。",
+                    ),
+                ),
+            ],
+            Some(&[]),
+        ),
+    );
+    add(
         "VehicleTrip",
         object(
             "NIO 官方行程及实际详情返回的能耗。",
@@ -3096,6 +3261,13 @@ fn schemas() -> Value {
                     opt(integer("急转弯次数。"), "急转弯次数。"),
                 ),
                 ("is_combined", boolean("是否为上游合并行程。")),
+                (
+                    "journey_metrics",
+                    opt(
+                        reference("VehicleJourneyMetrics"),
+                        "可选行程详情指标；历史行程可能没有。",
+                    ),
+                ),
             ],
             None,
         ),
@@ -4150,6 +4322,7 @@ mod tests {
             "VehicleChargingSession",
             "VehicleChargingSessionPage",
             "VehicleTripLocation",
+            "VehicleJourneyMetrics",
             "VehicleTrip",
             "VehicleTripPage",
             "VehicleTripTrack",

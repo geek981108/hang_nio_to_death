@@ -603,6 +603,7 @@ struct JourneyDetails {
     rapid_deceleration: Option<u32>,
     rapid_swerve: Option<u32>,
     track: Vec<VehicleTripTrackPoint>,
+    metrics: Option<crate::models::VehicleJourneyMetrics>,
 }
 
 impl JourneyDetails {
@@ -623,8 +624,69 @@ impl JourneyDetails {
             rapid_deceleration: count("rapid_deceleration"),
             rapid_swerve: count("rapid_swerve"),
             track: track_points(data),
+            metrics: journey_metrics(data),
         }
     }
+}
+
+fn journey_metrics(data: Option<&Value>) -> Option<crate::models::VehicleJourneyMetrics> {
+    let data = data?;
+    let number = |key| {
+        data.get(key)
+            .and_then(value_as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
+    let scalar = |value: Option<&Value>| {
+        value.and_then(|value| match value {
+            Value::Bool(_) => Some(value.clone()),
+            Value::Number(_) if value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0) => {
+                Some(value.clone())
+            }
+            Value::String(s)
+                if !s.trim().is_empty()
+                    && s.trim()
+                        .parse::<f64>()
+                        .map_or(true, |n| n.is_finite() && n >= 0.0) =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        })
+    };
+    let metrics = crate::models::VehicleJourneyMetrics {
+        dri_eng_pct: number("dri_eng_pct"),
+        adas_eng_pct: number("adas_eng_pct"),
+        hv_ass_eng_pct: number("hv_ass_eng_pct"),
+        hvh_eng_pct: number("hvh_eng_pct"),
+        lv_ass_eng_pct: number("lv_ass_eng_pct"),
+        reg_eng_pct: number("reg_eng_pct"),
+        start_dump_energy: number("start_dump_energy"),
+        end_dump_energy: number("end_dump_energy"),
+        start_soc: number("start_soc"),
+        end_soc: number("end_soc"),
+        start_remaining_range: number("start_remaining_range"),
+        end_remaining_range: number("end_remaining_range"),
+        trip_average_drive_consum: number("trip_average_drive_consum"),
+        nop_duration: number("nop_duration"),
+        np_duration: number("np_duration"),
+        nop_odometer: number("nop_odometer"),
+        np_odometer: number("np_odometer"),
+        nop_mileage: number("nop_mileage"),
+        np_mileage: number("np_mileage"),
+        nop_freeway_duration: number("nop_freeway_duration"),
+        nop_freeway_odometer: number("nop_freeway_odometer"),
+        nop_urban_duration: number("nop_urban_duration"),
+        nop_urban_odometer: number("nop_urban_odometer"),
+        nop_touch_trip_count: number("nopTouchTripCount"),
+        zero_hard_brake: scalar(data.get("zero_hard_brake")),
+        zero_touch: scalar(data.get("zero_touch")),
+        weather_code: scalar(data.pointer("/entertainment/weather/code")).and_then(|v| match v {
+            Value::String(s) => Some(s),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }),
+    };
+    (metrics != crate::models::VehicleJourneyMetrics::default()).then_some(metrics)
 }
 
 /// The journey detail `track` is a plain array of GPS samples. Points with
@@ -729,6 +791,7 @@ fn trip_page_from_payload(payload: Value) -> Result<VehicleTripPage, VehicleErro
                 rapid_deceleration_count: item.rapid_deceleration,
                 rapid_swerve_count: item.rapid_swerve,
                 is_combined: item.is_comb,
+                journey_metrics: None,
             })
         })
         .collect::<Result<Vec<_>, VehicleError>>()?;
@@ -804,6 +867,7 @@ fn apply_journey_details(
     trip: &mut VehicleTrip,
     details: JourneyDetails,
 ) -> (bool, Vec<VehicleTripTrackPoint>) {
+    trip.journey_metrics = details.metrics.or(trip.journey_metrics.take());
     // Preserve list values; only fill gaps from the detail response.
     trip.maximum_speed_kph = trip.maximum_speed_kph.or(details.max_speed);
     trip.odometer_kilometers = trip
@@ -1545,6 +1609,49 @@ mod tests {
     }
 
     #[test]
+    fn journey_metrics_preserve_reported_zero_and_regeneration() {
+        let data = serde_json::json!({
+            "dri_eng_pct": 80, "adas_eng_pct": "2", "hv_ass_eng_pct": 10,
+            "hvh_eng_pct": 0, "lv_ass_eng_pct": 8, "reg_eng_pct": 31,
+            "start_dump_energy": 25.1, "end_dump_energy": 11.3,
+            "start_soc": 65, "end_soc": 38,
+            "start_remaining_range": 200, "end_remaining_range": 111,
+            "trip_average_drive_consum": "-1",
+            "nop_duration": 180, "np_duration": -1,
+            "nop_odometer": 2.1, "np_odometer": null,
+            "nop_mileage": "2", "np_mileage": "not available",
+            "nop_freeway_duration": 120, "nop_freeway_odometer": 1.8,
+            "nop_urban_duration": 60, "nop_urban_odometer": 0.3,
+            "nopTouchTripCount": 0, "zero_hard_brake": false,
+            "zero_touch": "-1", "entertainment": {"weather": {"code":"0"}}
+        });
+        let metrics = JourneyDetails::from_data(Some(&data)).metrics.unwrap();
+        assert_eq!(metrics.dri_eng_pct, Some(80.0));
+        assert_eq!(metrics.adas_eng_pct, Some(2.0));
+        assert_eq!(metrics.hvh_eng_pct, Some(0.0));
+        assert_eq!(metrics.reg_eng_pct, Some(31.0));
+        assert_eq!(metrics.start_dump_energy, Some(25.1));
+        assert_eq!(metrics.end_soc, Some(38.0));
+        assert_eq!(metrics.nop_touch_trip_count, Some(0.0));
+        assert_eq!(metrics.np_duration, None);
+        assert_eq!(metrics.np_mileage, None);
+        assert_eq!(metrics.np_odometer, None);
+        assert_eq!(metrics.trip_average_drive_consum, None);
+        assert_eq!(metrics.zero_hard_brake, Some(serde_json::json!(false)));
+        assert_eq!(metrics.zero_touch, None);
+        assert_eq!(metrics.weather_code.as_deref(), Some("0"));
+        assert!(JourneyDetails::from_data(None).metrics.is_none());
+        assert!(
+            JourneyDetails::from_data(Some(&serde_json::json!({
+                "start_soc": -1, "entertainment": {"weather": {"code": -1}},
+                "zero_touch": {"unexpected": true}
+            })))
+            .metrics
+            .is_none()
+        );
+    }
+
+    #[test]
     fn journey_detail_overrides_provisional_list_event_counts() {
         let mut trip = trip_page_from_payload(serde_json::json!({
             "result_code": "success",
@@ -1566,7 +1673,9 @@ mod tests {
             "end_odo": "1234.5",
             "rapid_acceleration": 3,
             "rapid_deceleration": "2",
-            "rapid_swerve": 0
+            "rapid_swerve": 0,
+            "dri_eng_pct": 85,
+            "reg_eng_pct": 35
         });
 
         assert!(!apply_journey_details(&mut trip, JourneyDetails::from_data(Some(&data))).0);
@@ -1576,6 +1685,8 @@ mod tests {
         assert_eq!(item["rapid_acceleration_count"], 3);
         assert_eq!(item["rapid_deceleration_count"], 2);
         assert_eq!(item["rapid_swerve_count"], 0);
+        assert_eq!(item["journey_metrics"]["dri_eng_pct"], 85.0);
+        assert_eq!(item["journey_metrics"]["reg_eng_pct"], 35.0);
     }
 
     #[test]

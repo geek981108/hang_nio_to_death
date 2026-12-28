@@ -196,7 +196,7 @@ impl Store {
                       duration_minutes, start_location, end_location, average_speed_kph, \
                       average_energy_consumption_kwh_per_100km, energy_consumed_kwh, maximum_speed_kph, \
                       odometer_kilometers, rapid_acceleration_count, rapid_deceleration_count, \
-                      rapid_swerve_count, is_combined FROM vehicle_trips WHERE vehicle_id = ?";
+                      rapid_swerve_count, is_combined, journey_metrics FROM vehicle_trips WHERE vehicle_id = ?";
         let sql = if query_time.is_some() {
             format!(
                 "{select} AND started_at < to_timestamp(?) ORDER BY started_at DESC, journey_id DESC LIMIT ?"
@@ -313,20 +313,24 @@ impl Store {
                 Ok((
                     serde_json::to_string(&trip.start_location)?,
                     serde_json::to_string(&trip.end_location)?,
+                    trip.journey_metrics
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
                 ))
             })
             .collect::<Result<Vec<_>, serde_json::Error>>()
             .map_err(db::Error::from)?;
         let mut conn = self.pool.get().await.map_err(db::Error::from)?;
         conn.transaction::<_, db::Error, _>(|conn| Box::pin(async move {
-            for (trip, (start_location, end_location)) in trips.iter().zip(locations) {
+            for (trip, (start_location, end_location, journey_metrics)) in trips.iter().zip(locations) {
                 db::query(
                     "INSERT INTO vehicle_trips \
                      (vehicle_id, journey_id, trip_id, started_at, ended_at, distance_kilometers, duration_minutes, \
                       start_location, end_location, average_speed_kph, average_energy_consumption_kwh_per_100km, \
                       energy_consumed_kwh, maximum_speed_kph, odometer_kilometers, rapid_acceleration_count, \
-                      rapid_deceleration_count, rapid_swerve_count, is_combined) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), CAST(? AS jsonb), ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                      rapid_deceleration_count, rapid_swerve_count, is_combined, journey_metrics) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), CAST(? AS jsonb), ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(jsonb_strip_nulls(CAST(? AS jsonb)), '{}'::jsonb)) \
                      ON CONFLICT (vehicle_id, journey_id) DO UPDATE SET \
                       trip_id = COALESCE(EXCLUDED.trip_id, vehicle_trips.trip_id), \
                       started_at = EXCLUDED.started_at, ended_at = EXCLUDED.ended_at, \
@@ -359,6 +363,8 @@ impl Store {
                           THEN vehicle_trips.rapid_deceleration_count ELSE COALESCE(EXCLUDED.rapid_deceleration_count, vehicle_trips.rapid_deceleration_count) END, \
                       rapid_swerve_count = CASE WHEN EXCLUDED.rapid_swerve_count = 0 AND vehicle_trips.rapid_swerve_count > 0 \
                           THEN vehicle_trips.rapid_swerve_count ELSE COALESCE(EXCLUDED.rapid_swerve_count, vehicle_trips.rapid_swerve_count) END, \
+                      journey_metrics = CASE WHEN EXCLUDED.journey_metrics IS NULL THEN vehicle_trips.journey_metrics \
+                          ELSE COALESCE(vehicle_trips.journey_metrics, '{}'::jsonb) || jsonb_strip_nulls(EXCLUDED.journey_metrics) END, \
                       is_combined = EXCLUDED.is_combined, updated_at = NOW()",
                 )
                 .bind(vehicle_id)
@@ -379,6 +385,7 @@ impl Store {
                 .bind(trip.rapid_deceleration_count.map(i64::from))
                 .bind(trip.rapid_swerve_count.map(i64::from))
                 .bind(trip.is_combined)
+                .bind(journey_metrics)
                 .execute_conn(conn)
                 .await?;
             }
@@ -3145,6 +3152,7 @@ mod tests {
             rapid_deceleration_count: None,
             rapid_swerve_count: None,
             is_combined: false,
+            journey_metrics: None,
         };
         store
             .upsert_vehicle_trips("vehicle-1", &[trip("older", 8), trip("newer", 9)])
@@ -3299,9 +3307,10 @@ mod tests {
 
     #[tokio::test]
     async fn vehicle_trips_upsert_preserves_missing_metrics_and_isolates_vehicles() {
-        let Ok(store) = Store::in_memory().await else {
+        if std::env::var("NIO_TEST_POSTGRES_URL").is_err() {
             return;
-        };
+        }
+        let store = Store::in_memory().await.unwrap();
         let location = crate::models::VehicleTripLocation {
             address: Some("起点".to_owned()),
             poi: None,
@@ -3331,6 +3340,7 @@ mod tests {
             rapid_deceleration_count: Some(2),
             rapid_swerve_count: Some(0),
             is_combined: false,
+            journey_metrics: None,
         };
         store
             .upsert_vehicle_trips("vehicle-1", &[trip.clone()])
@@ -3353,6 +3363,73 @@ mod tests {
             .upsert_vehicle_trips("vehicle-2", &[trip])
             .await
             .unwrap();
+
+        // Replay the additive migration over populated legacy rows in this isolated
+        // test schema; migration must neither manufacture metrics nor lose rows.
+        db::query(include_str!(
+            "../pg_migrations/0028_vehicle_trip_journey_metrics/down.sql"
+        ))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        db::query(include_str!(
+            "../pg_migrations/0028_vehicle_trip_journey_metrics/up.sql"
+        ))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let legacy = store.vehicle_trips("vehicle-2", 20, None).await.unwrap();
+        assert_eq!(legacy.items[0].journey_metrics, None);
+
+        let mut enriched = store
+            .vehicle_trips("vehicle-1", 20, None)
+            .await
+            .unwrap()
+            .items
+            .remove(0);
+        enriched.journey_metrics = Some(crate::models::VehicleJourneyMetrics {
+            dri_eng_pct: Some(85.0),
+            reg_eng_pct: Some(30.0),
+            end_soc: Some(51.0),
+            hvh_eng_pct: Some(0.0),
+            weather_code: Some("0".to_owned()),
+            ..Default::default()
+        });
+        store
+            .upsert_vehicle_trips("vehicle-1", &[enriched.clone()])
+            .await
+            .unwrap();
+        enriched.journey_metrics = Some(crate::models::VehicleJourneyMetrics {
+            end_soc: Some(48.0),
+            zero_touch: Some(serde_json::json!(false)),
+            ..Default::default()
+        });
+        store
+            .upsert_vehicle_trips("vehicle-1", &[enriched.clone()])
+            .await
+            .unwrap();
+        enriched.journey_metrics = None;
+        store
+            .upsert_vehicle_trips("vehicle-1", &[enriched])
+            .await
+            .unwrap();
+        let latest = store.vehicle_trips("vehicle-1", 20, None).await.unwrap();
+        let metrics = latest.items[0].journey_metrics.as_ref().unwrap();
+        assert_eq!(metrics.dri_eng_pct, Some(85.0));
+        assert_eq!(metrics.reg_eng_pct, Some(30.0));
+        assert_eq!(metrics.end_soc, Some(48.0));
+        assert_eq!(metrics.hvh_eng_pct, Some(0.0));
+        assert_eq!(metrics.zero_touch, Some(serde_json::json!(false)));
+        assert_eq!(metrics.weather_code.as_deref(), Some("0"));
+        assert_eq!(
+            store
+                .vehicle_trips("vehicle-2", 20, None)
+                .await
+                .unwrap()
+                .items[0]
+                .journey_metrics,
+            None
+        );
 
         let rows = db::query("SELECT * FROM vehicle_trips ORDER BY vehicle_id")
             .fetch_all(&store.pool)
@@ -3432,6 +3509,7 @@ mod tests {
             rapid_deceleration_count: None,
             rapid_swerve_count: None,
             is_combined: false,
+            journey_metrics: None,
         };
         store
             .upsert_vehicle_trips("vehicle-1", &[refreshed.clone()])

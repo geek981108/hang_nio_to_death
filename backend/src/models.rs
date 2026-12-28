@@ -408,6 +408,39 @@ pub struct VehicleTripLocation {
     pub longitude: Option<f64>,
 }
 
+/// Optional upstream journey-detail fields. Raw reported values, with no unit
+/// conversion or inference; regeneration is not a mutually exclusive energy share.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct VehicleJourneyMetrics {
+    pub dri_eng_pct: Option<f64>,
+    pub adas_eng_pct: Option<f64>,
+    pub hv_ass_eng_pct: Option<f64>,
+    pub hvh_eng_pct: Option<f64>,
+    pub lv_ass_eng_pct: Option<f64>,
+    pub reg_eng_pct: Option<f64>,
+    pub start_dump_energy: Option<f64>,
+    pub end_dump_energy: Option<f64>,
+    pub start_soc: Option<f64>,
+    pub end_soc: Option<f64>,
+    pub start_remaining_range: Option<f64>,
+    pub end_remaining_range: Option<f64>,
+    pub trip_average_drive_consum: Option<f64>,
+    pub nop_duration: Option<f64>,
+    pub np_duration: Option<f64>,
+    pub nop_odometer: Option<f64>,
+    pub np_odometer: Option<f64>,
+    pub nop_mileage: Option<f64>,
+    pub np_mileage: Option<f64>,
+    pub nop_freeway_duration: Option<f64>,
+    pub nop_freeway_odometer: Option<f64>,
+    pub nop_urban_duration: Option<f64>,
+    pub nop_urban_odometer: Option<f64>,
+    pub nop_touch_trip_count: Option<f64>,
+    pub zero_hard_brake: Option<serde_json::Value>,
+    pub zero_touch: Option<serde_json::Value>,
+    pub weather_code: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct VehicleTrip {
     pub id: String,
@@ -427,6 +460,7 @@ pub struct VehicleTrip {
     pub rapid_deceleration_count: Option<u32>,
     pub rapid_swerve_count: Option<u32>,
     pub is_combined: bool,
+    pub journey_metrics: Option<VehicleJourneyMetrics>,
 }
 
 #[derive(Debug, Serialize)]
