@@ -434,6 +434,30 @@ struct VehicleLiveDetails: Codable, Equatable, Sendable {
                 : "采样 " + sampledAt.formatted(date: .omitted, time: .standard)
         }
 
+        /// Applies only to the confirmed heating/ventilation and parking-mode switches.
+        /// Door, window, mirror and charger values use their own semantics.
+        static func switchLabel(_ value: Double?) -> String {
+            switch value {
+            case 0: return "关闭"
+            case 1: return "开启"
+            case let value?:
+                let raw = Int(exactly: value).map(String.init) ?? String(value)
+                return "未知 (\(raw))"
+            default: return "—"
+            }
+        }
+
+        /// Zero-filled third-row placeholders do not prove a third row exists.
+        /// For ET5T the model itself has no third row, regardless of raw placeholder values.
+        func showsThirdRowSeats(modelType: String?) -> Bool {
+            let normalized = modelType?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased().filter { $0.isLetter || $0.isNumber }
+            if normalized == "ET5T" || normalized == "ET5TOURING" { return false }
+            return ["seat_heat_thrd_le_sts", "seat_heat_thrd_ri_sts"].contains {
+                numbers[$0] == 1
+            }
+        }
+
         static func doorLabel(_ value: Int?) -> String {
             switch value {
             case 0: return "打开"

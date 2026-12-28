@@ -2868,6 +2868,33 @@ struct NIOPowerSwapAssistTests {
         #expect(afterDelete.map(\.name) == ["周末回家"])
     }
 
+    @Test func telemetrySwitchLabelsUseOnlyConfirmedBinaryValues() {
+        #expect(VehicleLiveDetails.Group.switchLabel(0) == "关闭")
+        #expect(VehicleLiveDetails.Group.switchLabel(1) == "开启")
+        #expect(VehicleLiveDetails.Group.switchLabel(2) == "未知 (2)")
+        #expect(VehicleLiveDetails.Group.switchLabel(-1) == "未知 (-1)")
+        #expect(VehicleLiveDetails.Group.switchLabel(0.5) == "未知 (0.5)")
+        #expect(VehicleLiveDetails.Group.switchLabel(nil) == "—")
+        // These values are NOT binary heating/parking switches.
+        #expect(VehicleLiveDetails.Group.doorLabel(0) == "打开")
+        #expect(VehicleLiveDetails.Group.doorLabel(1) == "关闭")
+        #expect(VehicleLiveDetails.Group.windowLabel(1) == "关闭")
+        #expect(VehicleLiveDetails.Group.windowLabel(30) == "打开 (30%)")
+    }
+
+    @Test func telemetryThirdRowDoesNotInferSeatsFromZeroPlaceholders() {
+        let zero = VehicleLiveDetails.Group(numbers: ["seat_heat_thrd_le_sts": 0, "seat_heat_thrd_ri_sts": 0], flags: [:], sampledAt: nil)
+        let active = VehicleLiveDetails.Group(numbers: ["seat_heat_thrd_le_sts": 1], flags: [:], sampledAt: nil)
+        let absent = VehicleLiveDetails.Group(numbers: [:], flags: [:], sampledAt: nil)
+        let unknown = VehicleLiveDetails.Group(numbers: ["seat_heat_thrd_le_sts": 2], flags: [:], sampledAt: nil)
+        #expect(!unknown.showsThirdRowSeats(modelType: nil))
+        #expect(!zero.showsThirdRowSeats(modelType: nil))
+        #expect(!zero.showsThirdRowSeats(modelType: "ET5T"))
+        #expect(!absent.showsThirdRowSeats(modelType: nil))
+        #expect(!active.showsThirdRowSeats(modelType: "ET5 Touring"))
+        #expect(active.showsThirdRowSeats(modelType: "ES8"))
+    }
+
     @Test func liveTelemetryMergesFreshestWholeGroupsAndPreservesMissingValues() throws {
         let config = try BackendConfiguration(baseURLString: "https://fixture.invalid", apiKey: String(repeating: "a", count: 32))
         let client = BackendClient(configuration: config)

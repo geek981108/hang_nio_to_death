@@ -99,7 +99,7 @@ struct VehicleDetailView: View {
                     }
                     metricsGrid(dashboard)
                     if let details = dashboard.liveDetails {
-                        liveDetailsCard(details, connected: dashboard.isConnected)
+                        liveDetailsCard(details, connected: dashboard.isConnected, modelType: viewModel.vehicleProfile?.modelType)
                     }
                     batterySection(dashboard)
                     locationSection(dashboard)
@@ -469,7 +469,7 @@ struct VehicleDetailView: View {
 
     /// Independent OTA card: do not conflate download progress with installed
     /// firmware or the legacy special-status vehicle-control interlock.
-    private func liveDetailsCard(_ details: VehicleLiveDetails, connected: Bool) -> some View {
+    private func liveDetailsCard(_ details: VehicleLiveDetails, connected: Bool, modelType: String? = nil) -> some View {
         let tyre = details.groups["tyre_status"]
         let hvac = details.groups["hvac_status"]
         let pressures = VehicleLiveDetails.wheels.compactMap { tyre?.tyrePressure($0) }
@@ -495,7 +495,7 @@ struct VehicleDetailView: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("vehicle.liveDetails.toggle")
-            if !pressures.isEmpty || hvac?.flags["air_conditioner_on"] != nil {
+            if !showingLiveDetails && (!pressures.isEmpty || hvac?.flags["air_conditioner_on"] != nil) {
                 HStack(alignment: .top, spacing: 20) {
                     if let tyre, let low = pressures.min(), let high = pressures.max() {
                         VStack(alignment: .leading, spacing: 3) {
@@ -525,7 +525,7 @@ struct VehicleDetailView: View {
                 Divider()
                 if let tyre {
                     liveGroupHeading("轮胎", group: tyre)
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    LazyVGrid(columns: liveColumns, spacing: 8) {
                         ForEach(Array(VehicleLiveDetails.wheels.enumerated()), id: \.element) { index, key in
                             let pressure = tyre.tyrePressure(key)
                             let temperature = tyre.tyreTemperature(key)
@@ -549,58 +549,88 @@ struct VehicleDetailView: View {
                         }
                     }
                 }
-                if let door = details.groups["door_status"] {
-                    liveGroupHeading("车门", group: door)
-                    ForEach(Array(VehicleLiveDetails.wheels.enumerated()), id: \.element) { index, key in
-                        liveValueRow(["左前", "右前", "左后", "右后"][index],
-                                     VehicleLiveDetails.Group.doorLabel(door.code("door_ajar_" + key + "_status")))
+                let door = details.groups["door_status"]
+                let window = details.groups["window_status"]
+                if door != nil || window != nil {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("车门、车窗与后视镜").font(.subheadline.weight(.semibold))
+                        if let door {
+                            Text("车门 · \(door.freshness(at: Date()))").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        if let window {
+                            Text("车窗 · \(window.freshness(at: Date()))").font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
-                    liveValueRow("前舱盖", VehicleLiveDetails.Group.doorLabel(door.code("engine_hood_ajar_status")))
-                    liveValueRow("尾门", VehicleLiveDetails.Group.doorLabel(door.code("tailgate_ajar_status")))
-                    if let code = door.code("second_charge_port_ajar_status") {
-                        liveValueRow("第二充电口", VehicleLiveDetails.Group.doorLabel(code))
+                    .padding(.top, 8)
+                    liveAccessGrid(door: door, window: window)
+                    if let door {
+                        liveStateGrid(door, fields: [
+                            ("engine_hood_ajar_status", "前舱盖", "car.side"),
+                            ("tailgate_ajar_status", "尾门", "car.rear"),
+                            ("second_charge_port_ajar_status", "第二充电口", "ev.plug.dc")
+                        ], style: .door)
+                    }
+                    if let window {
+                        liveStateGrid(window, fields: [
+                            ("sun_roof_posn", "天窗", "sun.max"),
+                            ("mirr_frnt_le_sts", "左后视镜", "rectangle.lefthalf.inset.filled"),
+                            ("mirr_frnt_ri_sts", "右后视镜", "rectangle.righthalf.inset.filled")
+                        ], style: .raw)
                     }
                 }
-                if let window = details.groups["window_status"] {
-                    liveGroupHeading("车窗", group: window)
-                    ForEach(Array(VehicleLiveDetails.wheels.enumerated()), id: \.element) { index, key in
-                        liveValueRow(["左前", "右前", "左后", "右后"][index],
-                                     VehicleLiveDetails.Group.windowLabel(window.code("win_" + key + "_posn")))
+                if let hvac, let ac = hvac.flags["air_conditioner_on"] {
+                    HStack(spacing: 8) {
+                        Image(systemName: "fan.fill")
+                            .foregroundStyle(ac ? AppPalette.blue : .secondary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("空调").font(.subheadline.weight(.semibold))
+                            Text(hvac.freshness(at: Date())).font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        liveStatusBadge(ac ? "开启" : "关闭", tint: ac ? AppPalette.blue : .secondary)
                     }
-                    liveRawRows(window, fields: [("sun_roof_posn", "天窗"), ("mirr_frnt_le_sts", "左后视镜"), ("mirr_frnt_ri_sts", "右后视镜")])
+                    .padding(10)
+                    .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
                 }
                 if let heating = details.groups["heating_status"] {
                     liveGroupHeading("加热与通风", group: heating)
-                    liveRawRows(heating, fields: [
-                        ("btry_warm_up_sts", "电池加热"), ("hv_batt_pre_sts", "电池预热"),
-                        ("steer_wheel_heat_sts", "方向盘加热"),
-                        ("seat_heat_frnt_le_sts", "左前座椅加热"), ("seat_heat_frnt_ri_sts", "右前座椅加热"),
-                        ("seat_heat_re_le_sts", "左后座椅加热"), ("seat_heat_re_ri_sts", "右后座椅加热"),
-                        ("seat_heat_thrd_le_sts", "第三排左加热"), ("seat_heat_thrd_ri_sts", "第三排右加热"),
-                        ("seat_vent_frnt_le_sts", "左前座椅通风"), ("seat_vent_frnt_ri_sts", "右前座椅通风"),
-                        ("seat_vent_re_le_sts", "左后座椅通风"), ("seat_vent_re_ri_sts", "右后座椅通风")
-                    ])
+                    liveStateGrid(heating, fields: [
+                        ("btry_warm_up_sts", "电池加热", "battery.75percent"),
+                        ("hv_batt_pre_sts", "电池预热", "thermometer.sun"),
+                        ("steer_wheel_heat_sts", "方向盘加热", "steeringwheel")
+                    ], style: .binary)
+                    liveSeatGrid(heating, modelType: modelType)
                 }
                 if let modes = details.groups["offcar_mode_status"] {
                     liveGroupHeading("驻车模式", group: modes)
-                    if let guardCode = modes.code("defender_mode") {
-                        liveValueRow("守卫模式", guardCode == 2 ? "开启" : "状态码 \(guardCode)")
-                    }
-                    liveRawRows(modes, fields: [("camping_mode", "露营模式"), ("pet_mode", "宠物模式"), ("power_hold_mode", "保持供电")])
+                    liveStateGrid(modes, fields: [
+                        ("defender_mode", "守卫模式", "shield.lefthalf.filled"),
+                        ("camping_mode", "露营模式", "tent"),
+                        ("pet_mode", "宠物模式", "pawprint.fill"),
+                        ("power_hold_mode", "保持供电", "bolt.circle")
+                    ], style: .binary)
                 }
                 if let soc = details.groups["soc_status"] {
-                    liveGroupHeading("充放电附加数据", group: soc)
-                    liveRawRows(soc, fields: [("v2l_status", "对外放电状态"), ("charger_type", "充电设备类型")])
+                    let fields = [("v2l_status", "对外放电", "powerplug"), ("charger_type", "充电设备", "ev.charger")]
+                    if fields.contains(where: { soc.code($0.0) != nil }) {
+                        liveGroupHeading("充放电附加数据", group: soc)
+                        liveStateGrid(soc, fields: fields, style: .raw)
+                    }
                 }
                 if let connection = details.groups["connection_status"] {
-                    liveGroupHeading("连接诊断", group: connection)
-                    ForEach(["adc_connected", "cdc_connected"], id: \.self) { key in
-                        if let value = connection.flags[key] {
-                            liveValueRow(key == "adc_connected" ? "ADC" : "CDC", value ? "已连接" : "未连接")
+                    let keys = ["adc_connected", "cdc_connected"].filter { connection.flags[$0] != nil }
+                    if !keys.isEmpty {
+                        liveGroupHeading("连接诊断", group: connection)
+                        LazyVGrid(columns: liveColumns, spacing: 8) {
+                            ForEach(keys, id: \.self) { key in
+                                let value = connection.flags[key] == true
+                                liveStatusTile(key == "adc_connected" ? "ADC" : "CDC", icon: "antenna.radiowaves.left.and.right",
+                                               status: value ? "已连接" : "未连接", tint: value ? AppPalette.green : .secondary)
+                            }
                         }
                     }
                 }
-                Text("未确认含义的状态只展示接口状态码；“—”代表尚未上报。")
+                Text("开关按车辆上报显示；其他状态保留原码，“—”代表尚未上报。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -608,25 +638,176 @@ struct VehicleDetailView: View {
     }
 
     private func liveGroupHeading(_ label: String, group: VehicleLiveDetails.Group) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(.subheadline.weight(.semibold))
-            Text(group.freshness(at: Date())).font(.caption2).foregroundStyle(.secondary)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(label).font(.subheadline.weight(.semibold))
+                Spacer(minLength: 4)
+                Text(group.freshness(at: Date())).font(.caption2).foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label).font(.subheadline.weight(.semibold))
+                Text(group.freshness(at: Date())).font(.caption2).foregroundStyle(.secondary)
+            }
         }
-        .padding(.top, 6)
+        .padding(.top, 8)
     }
 
-    private func liveValueRow(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(label).foregroundStyle(.secondary)
-            Spacer()
-            Text(value).multilineTextAlignment(.trailing).monospacedDigit()
-        }
-        .font(.subheadline)
+    private var liveColumns: [GridItem] {
+        [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
     }
 
-    private func liveRawRows(_ group: VehicleLiveDetails.Group, fields: [(String, String)]) -> some View {
-        ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
-            if let code = group.code(field.0) { liveValueRow(field.1, "状态码 \(code)") }
+    private enum LiveStateStyle {
+        case binary, door, raw
+    }
+
+    private func liveStateGrid(_ group: VehicleLiveDetails.Group,
+                               fields: [(String, String, String)], style: LiveStateStyle) -> some View {
+        let available = fields.filter { group.numbers[$0.0] != nil }
+        return LazyVGrid(columns: liveColumns, spacing: 8) {
+            ForEach(Array(available.enumerated()), id: \.offset) { _, field in
+                let value = group.numbers[field.0]
+                let code = group.code(field.0)
+                let status: String = {
+                    switch style {
+                    case .binary: return VehicleLiveDetails.Group.switchLabel(value)
+                    case .door: return VehicleLiveDetails.Group.doorLabel(code)
+                    case .raw: return code.map { "状态码 \($0)" } ?? value.map { "状态码 \($0)" } ?? "—"
+                    }
+                }()
+                let tint: Color = {
+                    switch style {
+                    case .binary: return value == 1 ? AppPalette.green : value == 0 ? .secondary : AppPalette.amber
+                    case .door: return code == 0 ? AppPalette.amber : .secondary
+                    case .raw: return .secondary
+                    }
+                }()
+                liveStatusTile(field.1, icon: field.2, status: status, tint: tint)
+            }
+        }
+    }
+
+    private func liveAccessGrid(door: VehicleLiveDetails.Group?, window: VehicleLiveDetails.Group?) -> some View {
+        LazyVGrid(columns: liveColumns, spacing: 8) {
+            ForEach(Array(VehicleLiveDetails.wheels.enumerated()), id: \.element) { index, key in
+                let doorValue = door?.code("door_ajar_" + key + "_status")
+                let windowValue = window?.code("win_" + key + "_posn")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(["左前", "右前", "左后", "右后"][index])
+                        .font(.caption.weight(.semibold))
+                    if door != nil {
+                        HStack(spacing: 5) {
+                            Label("车门", systemImage: "door.left.hand.closed")
+                                .font(.caption2).foregroundStyle(.secondary)
+                            Spacer(minLength: 2)
+                            liveStatusBadge(VehicleLiveDetails.Group.doorLabel(doorValue),
+                                            tint: doorValue == 0 ? AppPalette.amber : .secondary)
+                        }
+                    }
+                    if window != nil {
+                        HStack(spacing: 5) {
+                            Label("车窗", systemImage: "rectangle")
+                                .font(.caption2).foregroundStyle(.secondary)
+                            Spacer(minLength: 2)
+                            liveStatusBadge(VehicleLiveDetails.Group.windowLabel(windowValue),
+                                            tint: windowValue.map { (2...100).contains($0) } == true ? AppPalette.amber : .secondary)
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    private func liveStatusTile(_ title: String, icon: String, status: String, tint: Color) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(tint)
+                .frame(width: 22)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                liveStatusBadge(status, tint: tint)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func liveStatusBadge(_ label: String, tint: Color) -> some View {
+        Text(label)
+            .font(.caption2.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.10), in: Capsule())
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func liveSeatGrid(_ group: VehicleLiveDetails.Group, modelType: String?) -> some View {
+        let seats = [[("frnt_le", "左前"), ("frnt_ri", "右前")],
+                     [("re_le", "左后"), ("re_ri", "右后")]]
+            + (group.showsThirdRowSeats(modelType: modelType) ? [[("thrd_le", "第三排左"), ("thrd_ri", "第三排右")]] : [])
+        let rows = seats.filter { row in
+            row.contains {
+                group.numbers["seat_heat_" + $0.0 + "_sts"] != nil ||
+                group.numbers["seat_vent_" + $0.0 + "_sts"] != nil
+            }
+        }
+        return Group {
+            if !rows.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "steeringwheel")
+                    Text("车厢座椅")
+                    Spacer()
+                    Text("车头方向 ↑")
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.top, 3)
+                LazyVGrid(columns: liveColumns, spacing: 8) {
+                    ForEach(Array(rows.flatMap { $0 }.enumerated()), id: \.offset) { _, seat in
+                        let heat = group.numbers["seat_heat_" + seat.0 + "_sts"]
+                        let vent = group.numbers["seat_vent_" + seat.0 + "_sts"]
+                        if heat == nil && vent == nil {
+                            // Keep passenger-side position if the driver's side has no report.
+                            Color.clear.frame(minHeight: 77).accessibilityHidden(true)
+                        } else {
+                            VStack(alignment: .leading, spacing: 7) {
+                                Label(seat.1, systemImage: "carseat.left.fill")
+                                    .font(.caption.weight(.semibold)).foregroundStyle(.primary)
+                                if let heat { liveSeatSwitch("加热", icon: "heat.waves", value: heat, tint: AppPalette.amber) }
+                                if let vent { liveSeatSwitch("通风", icon: "fan.fill", value: vent, tint: AppPalette.blue) }
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, minHeight: 77, alignment: .topLeading)
+                            .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func liveSeatSwitch(_ title: String, icon: String, value: Double, tint: Color) -> some View {
+        HStack(spacing: 5) {
+            Label(title, systemImage: icon)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(value == 1 ? tint : .secondary)
+            Spacer(minLength: 2)
+            liveStatusBadge(VehicleLiveDetails.Group.switchLabel(value),
+                            tint: value == 1 ? tint : value == 0 ? .secondary : AppPalette.amber)
         }
     }
 
