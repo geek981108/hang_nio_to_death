@@ -93,6 +93,10 @@ Android 原生客户端位于 [`android/`](android/README.md)，使用 Jetpack C
 
 <img src="docs/vehicle-ota-download.jpg" width="320" alt="ET5T 真机页面：Banyan 4.0.0 OTA 下载进度 54%">
 
+安装阶段真机截图：上游 `flash_progress=90` 对应 **9%**，预计总耗时 54 分 54 秒。采样时间与过期提示保留，进度不是实时倒计时。
+
+<img src="docs/vehicle-ota-install.png" width="320" alt="ET5T 真机页面：Banyan 4.0.0 OTA 安装进度 9%">
+
 ### iOS：行程能耗分解与辅助驾驶
 
 在「数据」中打开某次已完成行程，可以结合距离、耗电及轨迹查看上游提供的附加统计：
