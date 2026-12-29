@@ -1,0 +1,49 @@
+# Standalone installation; preserves its named PG18 volume across updates.
+name: nio
+
+services:
+  pg:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: nio_swap_history
+      POSTGRES_USER: nio_swap_history
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      # PG18 uses a versioned PGDATA directory under /var/lib/postgresql.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nio_swap_history -d nio_swap_history"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 10s
+
+  backend:
+    image: ${NIO_BACKEND_IMAGE:-nio-swap-history-backend:local}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ${NIO_ENV_FILE:-.env}
+    environment:
+      BIND_ADDR: 0.0.0.0:8080
+      # Use a URI-unreserved password (deploy.sh validates it).
+      DATABASE_URL: postgres://nio_swap_history:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@pg:5432/nio_swap_history
+      # The Rust listener is non-loopback inside the container.
+      API_KEY: ${API_KEY:?set API_KEY in .env}
+    depends_on:
+      pg:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${NIO_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--max-time", "3", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 15s
+
+volumes:
+  postgres-data:
