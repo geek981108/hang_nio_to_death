@@ -114,6 +114,8 @@ struct WatchStationLive: Decodable, Equatable, Sendable {
     let stationID: String
     let stationName: String
     let available75Count: Int
+    var available75CountComplete: Bool? = nil
+    var unclassifiedStandardRangeReadyCount: Int? = nil
     let isScannable: Bool?
     let currentFees: [Fee]
     let queue: Queue?
@@ -122,6 +124,8 @@ struct WatchStationLive: Decodable, Equatable, Sendable {
         case stationID = "station_id"
         case stationName = "station_name"
         case available75Count = "available_75_count"
+        case available75CountComplete = "available_75_count_complete"
+        case unclassifiedStandardRangeReadyCount = "unclassified_standard_range_ready_count"
         case isScannable = "is_scannable"
         case currentFees = "current_fees"
         case queue

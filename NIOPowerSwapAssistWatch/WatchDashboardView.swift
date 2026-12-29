@@ -489,10 +489,10 @@ struct WatchDashboardView: View {
 
             if let live = viewModel.stationLive {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("\(live.available75Count)")
+                    Text(live.available75CountComplete == false ? "—" : "\(live.available75Count)")
                         .font(.system(size: 26, weight: .bold, design: .rounded).monospacedDigit())
                         .foregroundStyle(live.available75Count > 0 ? .green : .orange)
-                    Text("块 75kWh")
+                    Text(live.available75CountComplete == false ? "75kWh 未知 · 标续\(live.unclassifiedStandardRangeReadyCount ?? 0)块" : "块 75kWh")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)

@@ -40,6 +40,21 @@ class BatteryReadinessMapperTest {
     }
 
     @Test
+    fun preservesAnonymousFamilyWithoutInventingSlotNumbers() {
+        val response = StationLiveResponse(stationId = "test", stationName = "站", batteryReadiness = listOf(
+            StationBatteryReadinessDto(batteryCapLevel = 1, progressPercent = 100.0, batteryOccupied = false, chargingTimeDescription = "可用"),
+            StationBatteryReadinessDto(batteryCapLevel = 1, progressPercent = 52.0, batteryOccupied = false, chargingTimeDescription = "约46分钟"),
+            StationBatteryReadinessDto(batteryCapLevel = 2, progressPercent = 100.0, batteryOccupied = false)
+        ))
+        val batteries = BatteryReadinessMapper.toSnapshotUi(response).batteries
+        assertEquals(listOf("70/75 kWh", "70/75 kWh", "100 kWh"), batteries.map { it.groupName })
+        assertEquals(3, batteries.map { it.id }.distinct().size)
+        assertTrue(batteries.all { it.slotId == 0 && it.productionDate == null })
+        assertEquals("约46分钟", batteries[1].chargingTimeDesc)
+        assertEquals(null, batteries[1].remainingMinutes)
+    }
+
+    @Test
     fun feePeriodSupportsMidnightWraparound() {
         val response = StationLiveResponse(
             stationId = "st_1",

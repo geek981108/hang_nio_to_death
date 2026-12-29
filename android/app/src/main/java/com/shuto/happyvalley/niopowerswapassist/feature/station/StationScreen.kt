@@ -266,6 +266,7 @@ fun StationScreen(
                     station = station,
                     distanceKm = resolvedDistanceKm,
                     readyCount = state.readyCount,
+                    exactInventoryUnknown = state.exactInventoryUnknown,
                     chargingCount = state.chargingCount,
                     occupiedCount = state.occupiedCount,
                     canOrder = state.isControlConfigured && !state.isCreatingOrder && station.statusText == null,
@@ -354,6 +355,7 @@ private fun StationHeroCard(
     station: StationSnapshotUi,
     distanceKm: Double?,
     readyCount: Int,
+    exactInventoryUnknown: Boolean,
     chargingCount: Int,
     occupiedCount: Int,
     canOrder: Boolean,
@@ -434,14 +436,14 @@ private fun StationHeroCard(
         ) {
             Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "$readyCount",
+                    text = if (exactInventoryUnknown) "—" else "$readyCount",
                     color = readyTint,
                     fontSize = 62.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = (-2.5).sp
                 )
                 Text(
-                    text = " 块电池可换",
+                    text = if (exactInventoryUnknown) " 标续70/75未区分" else " 块电池可换",
                     color = onDarkSecondary,
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(bottom = 13.dp)
@@ -660,6 +662,7 @@ private fun BatterySlotRow(slot: BatterySlotModel) {
         BatterySlotStatus.READY -> tokens.green
         BatterySlotStatus.CHARGING -> tokens.amber
         BatterySlotStatus.OCCUPIED -> colors.textSecondary
+        BatterySlotStatus.UNKNOWN -> colors.textSecondary
     }
     Column(Modifier.fillMaxWidth()) {
         Row(
@@ -676,7 +679,7 @@ private fun BatterySlotRow(slot: BatterySlotModel) {
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "#${slot.slotId}",
+                        text = if (slot.slotId > 0) "#${slot.slotId}" else "—",
                         color = tint,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold
@@ -691,7 +694,7 @@ private fun BatterySlotRow(slot: BatterySlotModel) {
                     )
                     val meta = buildList {
                         slot.remainingMinutes?.takeIf { it > 0 }?.let { add("预计还需 $it 分钟") }
-                        slot.chargingTimeDesc?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        slot.chargingTimeDesc?.takeIf { it.isNotBlank() && it.toIntOrNull() == null }?.let { add(it) }
                         slot.productionDate?.let { add("出厂 $it") }
                     }.joinToString(" · ")
                     if (meta.isNotBlank()) {

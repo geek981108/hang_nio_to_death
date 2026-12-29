@@ -1067,12 +1067,16 @@ struct NIOStationLiveStatus: Decodable, Sendable {
     let stationName: String
     let available75Count: Int
     let available75Batteries: [Battery]
+    var available75CountComplete: Bool? = nil
+    var unclassifiedStandardRangeReadyCount: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case stationID = "station_id"
         case stationName = "station_name"
         case available75Count = "available_75_count"
         case available75Batteries = "available_75_batteries"
+        case available75CountComplete = "available_75_count_complete"
+        case unclassifiedStandardRangeReadyCount = "unclassified_standard_range_ready_count"
     }
 
     struct Battery: Decodable, Equatable, Sendable {
@@ -1161,22 +1165,26 @@ struct NearestStationLive: Decodable, Sendable {
     struct BatteryReadinessEntry: Decodable, Sendable {
         let slotID: Int?
         let batteryCapSeries: Int?
+        let batteryCapLevel: Int?
         let capacityKwh: Double?
         let progressPercent: Double?
         let batteryOccupied: Bool?
         let batteryID: String?
         let productionDate: String?
         let chargingRemainingMinutes: Int?
+        let chargingTimeDescription: String?
 
         enum CodingKeys: String, CodingKey {
             case slotID = "slot_id"
             case batteryCapSeries = "battery_cap_series"
+            case batteryCapLevel = "battery_cap_level"
             case capacityKwh = "capacity_kwh"
             case progressPercent = "progress_percent"
             case batteryOccupied = "battery_occupied"
             case batteryID = "battery_id"
             case productionDate = "production_date"
             case chargingRemainingMinutes = "charging_remaining_minutes"
+            case chargingTimeDescription = "charging_time_description"
         }
     }
 
@@ -1188,20 +1196,10 @@ struct NearestStationLive: Decodable, Sendable {
     /// Same presentation model as a station fetched through a saved request.
     func stationSnapshot() -> SwapStationSnapshot {
         let batteries = batteryReadiness.enumerated().map { index, entry -> BatteryModel in
-            let type: String
-            switch entry.capacityKwh {
-            case 60: type = "60 kWh"
-            case 85: type = "85 kWh"
-            case 70: type = "70 kWh"
-            case 75: type = "75 kWh"
-            case 100: type = "100 kWh"
-            case 102: type = "102 kWh"
-            case 150: type = "150 kWh"
-            default: type = "容量未知"
-            }
+            let type = BatteryModel.capacityLabel(capacity: entry.capacityKwh, series: entry.batteryCapSeries, level: entry.batteryCapLevel)
             let slot = entry.slotID ?? 0
             let trimmedID = entry.batteryID?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedID = (trimmedID?.isEmpty == false ? trimmedID : nil) ?? "slot-\(slot)-\(index)"
+            let resolvedID = (trimmedID?.isEmpty == false ? trimmedID : nil) ?? (slot > 0 ? "slot-\(slot)-\(index)" : "anonymous-\(index)")
             return BatteryModel(
                 id: resolvedID,
                 chargingProgress: min(max(entry.progressPercent ?? 0, 0), 100),
@@ -1212,11 +1210,12 @@ struct NearestStationLive: Decodable, Sendable {
                 isOccupied: entry.batteryOccupied ?? false,
                 manufactureDate: entry.productionDate,
                 slotID: slot,
+                chargingTimeDescription: entry.chargingTimeDescription,
                 readinessKnown: entry.batteryOccupied != nil,
                 progressKnown: entry.progressPercent.map { (0...100).contains($0) } == true
             )
         }
-        .sorted { $0.slotID < $1.slotID }
+        .sorted { (max($0.slotID, 0) == 0 ? Int.max : $0.slotID) < (max($1.slotID, 0) == 0 ? Int.max : $1.slotID) }
         let fees = currentFees.map(\.item)
         let periods = feePeriods.map { FeePeriod(timePeriod: $0.timePeriod, fees: $0.fees.map(\.item)) }
         let feeInfo = fees.isEmpty && periods.isEmpty && feeNotices.isEmpty
@@ -1322,13 +1321,14 @@ extension NearestStationLive {
             guard battery.batteryOccupied == false, let soc = battery.progressPercent,
                   (0...100).contains(soc) else { incomplete = true; continue }
             guard soc >= 92 else { continue }
-            let capacity = battery.capacityKwh.flatMap { [60,70,75,85,100,102,150].contains($0) ? Int($0) : nil } ?? 0
+            let label = BatteryModel.capacityLabel(capacity: battery.capacityKwh, series: battery.batteryCapSeries, level: battery.batteryCapLevel)
+            let capacity = label == "70/75 kWh" ? 7075 : (Int(label.split(separator: " ").first ?? "") ?? 0)
             counts[capacity, default: 0] += 1
         }
         let total = counts.values.reduce(0,+)
-        var groups = [60,70,75,85,100,102,150,0].compactMap { capacity -> String? in
+        var groups = [60,70,75,7075,85,100,102,150,0].compactMap { capacity -> String? in
             guard let count = counts[capacity] else { return nil }
-            let name = capacity == 0 ? "容量未知" : "\(capacity) 度"
+            let name = capacity == 0 ? "容量未知" : (capacity == 7075 ? "70/75 度标续" : "\(capacity) 度")
             return "\(name) × \(count)"
         }
         if incomplete && total > 0 { groups.append("部分未知") }

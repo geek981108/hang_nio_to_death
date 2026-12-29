@@ -106,6 +106,9 @@ struct QueryStationBatteryIntent: AppIntent {
         let name = status.stationName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? requestedName
             : status.stationName
+        if status.available75CountComplete == false {
+            return "\(name)已确认可用75千瓦时电池\(status.available75Count)块；另有\(status.unclassifiedStandardRangeReadyCount ?? 0)块标续电池就绪，上游未区分70和75千瓦时，实际75千瓦时数量未知。"
+        }
         guard status.available75Count > 0 else {
             return "\(name)目前没有可用的75千瓦时电池。可用标准是未占用，并且电量不低于百分之92。"
         }

@@ -11,7 +11,8 @@ import kotlin.math.roundToInt
 enum class BatterySlotStatus(val label: String) {
     READY("可换电"),
     CHARGING("充电中"),
-    OCCUPIED("占用中")
+    OCCUPIED("占用中"),
+    UNKNOWN("状态未知")
 }
 
 data class BatterySlotModel(
@@ -23,17 +24,20 @@ data class BatterySlotModel(
     val chargingTimeDesc: String?,
     val isOccupied: Boolean,
     val batteryId: String?,
-    val productionDate: String?
+    val productionDate: String?,
+    val readinessKnown: Boolean = true,
+    val progressKnown: Boolean = true
 ) {
     val status: BatterySlotStatus
         get() = when {
             isOccupied -> BatterySlotStatus.OCCUPIED
+            !readinessKnown || !progressKnown -> BatterySlotStatus.UNKNOWN
             chargingProgress >= 92.0 -> BatterySlotStatus.READY
             else -> BatterySlotStatus.CHARGING
         }
 
     val progressText: String
-        get() = "${chargingProgress.coerceIn(0.0, 100.0).roundToInt()}%"
+        get() = if (progressKnown) "${chargingProgress.coerceIn(0.0, 100.0).roundToInt()}%" else "—"
 }
 
 data class FeeItemUi(
@@ -143,7 +147,7 @@ object BatteryReadinessMapper {
         "150 kWh"
     )
 
-    fun mapCapacityLabel(capacityKwh: Double?, capSeries: Int? = null): String {
+    fun mapCapacityLabel(capacityKwh: Double?, capSeries: Int? = null, capLevel: Int? = null): String {
         val rounded = capacityKwh?.takeIf { it.isFinite() && it > 0.0 }?.roundToInt()
         if (rounded != null) {
             return when (rounded) {
@@ -157,9 +161,18 @@ object BatteryReadinessMapper {
                 else -> "$rounded kWh"
             }
         }
-        return when (capSeries) {
+        when (capSeries) {
+            0 -> return "70 kWh"
+            3 -> return "75 kWh"
+            2 -> return "100 kWh"
+            8 -> return "102 kWh"
+        }
+        return when (capLevel) {
             1 -> "70/75 kWh"
             2 -> "100 kWh"
+            5 -> "60 kWh"
+            6 -> "85 kWh"
+            8 -> "102 kWh"
             else -> "其他电池"
         }
     }
@@ -186,7 +199,7 @@ object BatteryReadinessMapper {
     fun toSnapshotUi(response: StationLiveResponse): StationSnapshotUi {
         val availBySlot = response.available75Batteries.associateBy { it.slotId }
         val slots = response.batteryReadiness.mapIndexed { idx, entry: StationBatteryReadinessDto ->
-            val slotId = entry.slotId ?: (idx + 1)
+            val slotId = entry.slotId ?: 0
             val fallbackAvail = entry.slotId?.let { availBySlot[it] }
             val resolvedId = entry.batteryId?.takeIf { it.isNotBlank() }
                 ?: fallbackAvail?.batteryId?.takeIf { it.isNotBlank() }
@@ -194,10 +207,11 @@ object BatteryReadinessMapper {
                 ?: fallbackAvail?.productionDate?.takeIf { it.isNotBlank() }
             val group = mapCapacityLabel(
                 capacityKwh = entry.capacityKwh ?: fallbackAvail?.capacityKwh,
-                capSeries = entry.batteryCapSeries ?: fallbackAvail?.batteryCapSeries
+                capSeries = entry.batteryCapSeries ?: fallbackAvail?.batteryCapSeries,
+                capLevel = entry.batteryCapLevel
             )
             BatterySlotModel(
-                id = resolvedId ?: "slot-$slotId-$idx",
+                id = resolvedId ?: if (slotId > 0) "slot-$slotId-$idx" else "anonymous-$idx",
                 slotId = slotId,
                 groupName = group,
                 chargingProgress = (entry.progressPercent ?: fallbackAvail?.socPercent ?: 0.0)
@@ -206,7 +220,9 @@ object BatteryReadinessMapper {
                 chargingTimeDesc = entry.chargingTimeDescription,
                 isOccupied = entry.batteryOccupied == true || fallbackAvail?.occupied == true,
                 batteryId = resolvedId,
-                productionDate = prodDate
+                productionDate = prodDate,
+                readinessKnown = entry.batteryOccupied != null || fallbackAvail != null,
+                progressKnown = (entry.progressPercent ?: fallbackAvail?.socPercent)?.let { it in 0.0..100.0 } == true
             )
         }
 

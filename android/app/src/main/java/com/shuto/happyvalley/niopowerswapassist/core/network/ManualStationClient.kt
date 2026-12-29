@@ -1,5 +1,6 @@
 package com.shuto.happyvalley.niopowerswapassist.core.network
 
+import com.shuto.happyvalley.niopowerswapassist.core.domain.BatteryReadinessMapper
 import com.shuto.happyvalley.niopowerswapassist.core.domain.BatterySlotModel
 import com.shuto.happyvalley.niopowerswapassist.core.domain.FeeItemUi
 import com.shuto.happyvalley.niopowerswapassist.core.domain.FeePeriodUi
@@ -155,23 +156,28 @@ class ManualStationClient(
     private fun parsePayload(payload: JsonObject, name: String, stationId: String?): StationSnapshotUi {
         val battery = payload.obj("battery") ?: JsonObject(emptyMap())
         val groups = battery.arr("battery_cap_level_sort_list").orEmpty()
-        val raw = groups.flatMap { (it as? JsonObject)?.arr("battery_list").orEmpty() }
-            .ifEmpty { battery.arr("battery_list").orEmpty() }
-        val batteries = raw.mapIndexed { index, element ->
+        val raw = groups.flatMap { element ->
+            val group = element as? JsonObject
+            group?.arr("battery_list").orEmpty().map { it to group?.int("battery_cap_level") }
+        }.ifEmpty { battery.arr("battery_list").orEmpty().map { it to null } }
+        val batteries = raw.mapIndexed { index, (element, groupLevel) ->
             val b = element as? JsonObject ?: JsonObject(emptyMap())
             val batteryId = b.string("battery_id").orEmpty()
-            val slot = b.int("slot_id") ?: (index + 1)
-            val cap = capLabel(b.int("battery_cap_series"), batteryId, b.string("lower_case_desc").orEmpty())
+            val slot = b.int("slot_id") ?: 0
+            val cap = capLabel(b.int("battery_cap_series"), b.int("battery_cap_level") ?: groupLevel, batteryId, b.string("lower_case_desc").orEmpty())
+            val timeDesc = b.string("charging_time_desc_detail")?.takeIf { it.isNotBlank() } ?: b.string("charging_time_desc")
             BatterySlotModel(
-                id = batteryId.ifBlank { "slot-$slot" },
+                id = batteryId.ifBlank { if (slot > 0) "slot-$slot-$index" else "anonymous-$index" },
                 slotId = slot,
                 groupName = cap,
                 chargingProgress = (b.double("progress") ?: 0.0).coerceIn(0.0, 100.0),
-                remainingMinutes = b.int("charging_time_desc")?.takeIf { it > 0 },
-                chargingTimeDesc = null,
+                remainingMinutes = timeDesc?.trim()?.toIntOrNull()?.takeIf { it in 1..1440 },
+                chargingTimeDesc = timeDesc,
                 isOccupied = b.bool("battery_occupied") ?: false,
                 batteryId = batteryId.ifBlank { null },
-                productionDate = manufactureDate(batteryId)
+                productionDate = manufactureDate(batteryId),
+                readinessKnown = b.bool("battery_occupied") != null,
+                progressKnown = b.double("progress")?.let { it in 0.0..100.0 } == true
             )
         }.sortedBy { it.slotId }
         val feeInfo = payload.obj("fee_info")
@@ -233,7 +239,7 @@ class ManualStationClient(
         )
     }
 
-    private fun capLabel(series: Int?, batteryId: String, description: String): String {
+    private fun capLabel(series: Int?, level: Int?, batteryId: String, description: String): String {
         when (series) {
             0 -> return "70 kWh"
             3 -> return "75 kWh"
@@ -241,14 +247,16 @@ class ManualStationClient(
         }
         val compact = description.lowercase(Locale.US).replace(" ", "")
         if (compact.contains("70") && compact.contains("75")) {
-            return if (batteryId.startsWith("P007")) "70 kWh" else "75 kWh"
+            return if (batteryId.isBlank()) "70/75 kWh" else if (batteryId.startsWith("P007")) "70 kWh" else "75 kWh"
         }
         if (compact.contains("150")) return "150 kWh"
         if (compact.contains("102")) return "102 kWh"
         if (compact.contains("100")) return "100 kWh"
         if (compact.contains("75")) return if (batteryId.startsWith("P007")) "70 kWh" else "75 kWh"
         if (compact.contains("70")) return "70 kWh"
-        return description.ifBlank { "未知规格" }
+        if (compact.contains("60")) return "60 kWh"
+        if (compact.contains("85")) return "85 kWh"
+        return BatteryReadinessMapper.mapCapacityLabel(null, series, level)
     }
 
     private fun manufactureDate(batteryId: String): String? {

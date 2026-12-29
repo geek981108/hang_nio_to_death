@@ -693,33 +693,54 @@ pub(crate) fn decrypt_payload_with(
         .map_err(|_| ProviderError::Decryption)
 }
 
-fn battery_values(payload: &Value) -> Vec<&Value> {
+fn battery_values(payload: &Value) -> Vec<(&Value, Option<i64>)> {
     let battery = &payload["battery"];
-    if let Some(groups) = battery["battery_cap_level_sort_list"].as_array() {
-        groups
-            .iter()
-            .filter_map(|group| group["battery_list"].as_array())
-            .flat_map(|items| items.iter())
-            .collect()
-    } else {
+    let grouped: Vec<_> = battery["battery_cap_level_sort_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|group| {
+            let level = i64_value(&group["battery_cap_level"]);
+            group["battery_list"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |value| (value, level))
+        })
+        .collect();
+    if grouped.is_empty() {
         battery["battery_list"]
             .as_array()
-            .map(|items| items.iter().collect())
-            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .map(|value| (value, None))
+            .collect()
+    } else {
+        grouped
     }
+}
+
+fn effective_cap_level(value: &Value, group_level: Option<i64>) -> Option<i64> {
+    i64_value(&value["battery_cap_level"]).or(group_level)
 }
 
 fn parse_batteries(payload: &Value) -> Vec<BatteryObservation> {
     let mut batteries = battery_values(payload)
         .into_iter()
-        .filter_map(|value| {
+        .filter_map(|(value, group_level)| {
             let battery_id = string_value(&value["battery_id"])?;
             if battery_id.is_empty() {
                 return None;
             }
             let description =
                 string_value(&value["lower_case_desc"]).map(|value| value.replace(['(', ')'], ""));
-            let capacity_kwh = capacity_from_value(value, &battery_id, description.as_deref());
+            let capacity_kwh = capacity_from_value(value, &battery_id, description.as_deref())
+                .or_else(|| {
+                    capacity_from_cap_level(&serde_json::json!(effective_cap_level(
+                        value,
+                        group_level
+                    )))
+                });
             Some(BatteryObservation {
                 production_date: production_date_from_id(&battery_id),
                 battery_id,
@@ -741,28 +762,30 @@ fn parse_battery_readiness(
 ) -> Vec<StationBatteryReadiness> {
     let mut batteries = battery_values(payload)
         .into_iter()
-        .map(|value| {
-            let description =
-                string_value(&value["charging_time_desc"]).filter(|value| !value.trim().is_empty());
-            // The upstream field is documented in the App as minutes. Only
-            // numeric representations are converted; prose remains raw text.
-            let minutes = value["charging_time_desc"]
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok())
+        .map(|(value, group_level)| {
+            let description = string_value(&value["charging_time_desc_detail"])
+                .filter(|value| !value.trim().is_empty())
                 .or_else(|| {
-                    value["charging_time_desc"]
-                        .as_str()
-                        .and_then(|value| value.trim().parse::<u32>().ok())
-                })
+                    string_value(&value["charging_time_desc"])
+                        .filter(|value| !value.trim().is_empty())
+                });
+            // New upstream prose is approximate or bounded. Preserve it verbatim;
+            // only pure numeric values imply a numeric duration.
+            let minutes = description
+                .as_deref()
+                .and_then(|text| text.trim().parse::<u32>().ok())
                 .filter(|value| (1..=1440).contains(value));
+            let level = effective_cap_level(value, group_level);
             StationBatteryReadiness {
                 slot_id: i64_value(&value["slot_id"]),
                 battery_cap_series: i64_value(&value["battery_cap_series"]),
+                battery_cap_level: level,
                 capacity_kwh: capacity_from_value(
                     value,
                     &string_value(&value["battery_id"]).unwrap_or_default(),
                     value["lower_case_desc"].as_str(),
-                ),
+                )
+                .or_else(|| capacity_from_cap_level(&serde_json::json!(level))),
                 progress_percent: f64_value(&value["progress"])
                     .filter(|value| value.is_finite() && (0.0..=100.0).contains(value)),
                 battery_occupied: bool_value(&value["battery_occupied"]),
@@ -863,6 +886,7 @@ fn capacity_from_cap_level(value: &Value) -> Option<f64> {
         // Observed on 4th-gen shared swap stations:
         // level 5 = "(60kWh)" ("乐道标准续航级"),
         // level 6 = "(85kWh)" ("乐道长续航级").
+        2 => Some(100.0),
         5 => Some(60.0),
         6 => Some(85.0),
         8 => Some(102.0),
@@ -1457,5 +1481,101 @@ mod tests {
                 .iter()
                 .all(|battery| battery.battery_id.is_none())
         );
+    }
+    #[test]
+    fn current_anonymous_station_payload_preserves_family_and_charge_prose() {
+        let payload = serde_json::json!({"battery":{"battery_cap_level_sort_list":[
+            {"battery_cap_level":1,"battery_list":[
+                {"progress":100,"lower_case_desc":"(70/75kWh)","charging_time_desc_detail":"可用","battery_occupied":false},
+                {"progress":52,"battery_cap_level":1,"charging_time_desc_detail":"约46分钟","battery_occupied":false},
+                {"progress":31,"charging_time_desc_detail":">60分钟","battery_occupied":false}]},
+            {"battery_cap_level":2,"battery_list":[{"progress":100,"battery_occupied":false}]},
+            {"battery_list":[{"battery_cap_level":8,"lower_case_desc":"(900V 102kWh)","progress":100,"battery_occupied":false}]}
+        ]}});
+        let at = DateTime::parse_from_rfc3339("2026-12-29T02:38:21Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let rows = parse_live_details(&payload, at).battery_readiness;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            rows.iter().map(|row| row.capacity_kwh).collect::<Vec<_>>(),
+            vec![None, None, None, Some(100.0), Some(102.0)]
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.battery_cap_level)
+                .collect::<Vec<_>>(),
+            vec![Some(1), Some(1), Some(1), Some(2), Some(8)]
+        );
+        assert_eq!(
+            rows[1].charging_time_description.as_deref(),
+            Some("约46分钟")
+        );
+        assert_eq!(
+            rows[2].charging_time_description.as_deref(),
+            Some(">60分钟")
+        );
+        assert!(rows.iter().all(|row| row.slot_id.is_none()
+            && row.battery_id.is_none()
+            && row.production_date.is_none()
+            && row.charging_remaining_minutes.is_none()
+            && row.estimated_charge_complete_at.is_none()));
+        assert!(parse_batteries(&payload).is_empty());
+    }
+    #[test]
+    fn decodes_both_actual_anonymous_battery_payloads() {
+        let samples: Vec<Value> = serde_json::from_str(include_str!(
+            "../tests/fixtures/station_batteries_anonymous.json"
+        ))
+        .unwrap();
+        for (payload, expected_total, expected_standard, expected_ready) in
+            [(&samples[0], 10, 6, 2), (&samples[1], 14, 4, 1)]
+        {
+            let rows = parse_live_details(payload, Utc::now()).battery_readiness;
+            assert_eq!(rows.len(), expected_total);
+            let standard: Vec<_> = rows
+                .iter()
+                .filter(|r| r.battery_cap_level == Some(1))
+                .collect();
+            assert_eq!(standard.len(), expected_standard);
+            assert_eq!(
+                crate::models::station_75_inventory_status(&rows),
+                (false, expected_ready)
+            );
+            assert_eq!(
+                standard
+                    .iter()
+                    .filter(|r| r.battery_occupied == Some(false)
+                        && r.progress_percent.is_some_and(|v| v >= 92.0))
+                    .count(),
+                expected_ready
+            );
+            assert!(standard.iter().all(|row| row.capacity_kwh.is_none()));
+            assert!(rows.iter().all(|row| row.battery_id.is_none()
+                && row.slot_id.is_none()
+                && row.production_date.is_none()));
+            assert!(
+                standard
+                    .iter()
+                    .all(|row| row.charging_time_description.is_some())
+            );
+            let expected_descriptions: Vec<_> = battery_values(payload)
+                .iter()
+                .map(|(value, _)| {
+                    string_value(&value["charging_time_desc_detail"])
+                        .filter(|text| !text.trim().is_empty())
+                        .or_else(|| {
+                            string_value(&value["charging_time_desc"])
+                                .filter(|text| !text.trim().is_empty())
+                        })
+                })
+                .collect();
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.charging_time_description.clone())
+                    .collect::<Vec<_>>(),
+                expected_descriptions
+            );
+        }
     }
 }

@@ -2067,6 +2067,15 @@ fn schemas() -> Value {
                     ),
                 ),
                 (
+                    "battery_cap_level",
+                    opt(
+                        integer(
+                            "上游容量家族：1=70/75 kWh、2=100 kWh、5=60 kWh、6=85 kWh、8=102 kWh。",
+                        ),
+                        "与系列代码不同；缺失时为 null。",
+                    ),
+                ),
+                (
                     "capacity_kwh",
                     opt(
                         number("优先由 battery_cap_series 识别的容量，kWh。"),
@@ -2090,7 +2099,7 @@ fn schemas() -> Value {
                 (
                     "charging_time_description",
                     opt(
-                        text("上游 charging_time_desc 原文。"),
+                        text("优先上游 charging_time_desc_detail 原文，兼容 charging_time_desc。"),
                         "上游缺失时为 null。",
                     ),
                 ),
@@ -2206,7 +2215,15 @@ fn schemas() -> Value {
                 ),
                 (
                     "available_75_count",
-                    integer("满足可换筛选条件的 75 kWh 电池数量。"),
+                    integer("已确认精确 75 kWh 且满足可换筛选条件的电池数；非完整库存时为下限。"),
+                ),
+                (
+                    "available_75_count_complete",
+                    boolean("是否可完整判断精确75度可用数量。"),
+                ),
+                (
+                    "unclassified_standard_range_ready_count",
+                    integer("已就绪但无法区分70/75 kWh的标续电池数。"),
                 ),
                 (
                     "available_75_batteries",
@@ -2275,7 +2292,15 @@ fn schemas() -> Value {
                 ),
                 (
                     "available_75_count",
-                    integer("满足可换筛选条件的 75 kWh 电池数量。"),
+                    integer("已确认精确 75 kWh 且满足可换筛选条件的电池数；非完整库存时为下限。"),
+                ),
+                (
+                    "available_75_count_complete",
+                    boolean("是否可完整判断精确75度可用数量。"),
+                ),
+                (
+                    "unclassified_standard_range_ready_count",
+                    integer("已就绪但无法区分70/75 kWh的标续电池数。"),
                 ),
                 (
                     "available_75_batteries",

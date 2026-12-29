@@ -214,13 +214,14 @@ struct TVStationView: View {
         case .ready: return TVPalette.green
         case .charging: return TVPalette.blue
         case .occupied: return TVPalette.amber
+        case .unknown: return .secondary
         }
     }
 
     private func batterySlotCard(_ battery: BatteryModel, tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(String(format: "仓位 #%02d", battery.slotID))
+                Text(battery.slotID > 0 ? String(format: "仓位 #%02d", battery.slotID) : "仓位未上报")
                     .font(.callout.weight(.bold).monospacedDigit())
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -262,13 +263,15 @@ struct TVStationView: View {
                     Label("槽位使用中", systemImage: "arrow.triangle.2.circlepath")
                         .foregroundStyle(TVPalette.amber)
                 case .charging:
-                    if let minutes = battery.chargingRemainingMinutes, minutes > 0 {
-                        Label("预计剩余 \(minutes) 分", systemImage: "clock")
+                    if let time = battery.chargingTimeText {
+                        Label(time, systemImage: "clock")
                             .foregroundStyle(TVPalette.blue)
                     } else {
                         Label("正在充电", systemImage: "bolt.fill")
                             .foregroundStyle(TVPalette.blue)
                     }
+                case .unknown:
+                    Text("状态未上报").foregroundStyle(.secondary)
                 case .ready:
                     Text("满电待命")
                         .foregroundStyle(.secondary)

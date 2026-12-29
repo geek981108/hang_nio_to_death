@@ -1,0 +1,266 @@
+[
+  {
+    "battery": {
+      "hide_battery_info": false,
+      "wait_in_line": 0,
+      "wait_in_line_desc": "总排队",
+      "estimated_wait_in_line": 0,
+      "estimated_wait_in_line_desc": "到站预计排队",
+      "nav_count_desc": "总前往",
+      "battery_count": 10,
+      "battery_valid_count": 6,
+      "battery_cap_level_sort_list": [
+        {
+          "battery_cap_level": 1,
+          "battery_tab_name": "标续 (2/6)",
+          "wait_in_line": 0,
+          "waiting_desc": "正在排队",
+          "nav_count": 1,
+          "naving_desc": "正在前往",
+          "battery_list": [
+            {
+              "progress": 100.0,
+              "battery_cap_level": 1,
+              "lower_case_desc": "(70/75kWh)",
+              "battery_cap_series_desc": "标准续航级",
+              "charging_time_desc_detail": "可用",
+              "battery_occupied": false
+            },
+            {
+              "progress": 100.0,
+              "battery_cap_level": 1,
+              "lower_case_desc": "(70/75kWh)",
+              "battery_cap_series_desc": "标准续航级",
+              "charging_time_desc_detail": "可用",
+              "battery_occupied": false
+            },
+            {
+              "progress": 52.0,
+              "battery_cap_level": 1,
+              "lower_case_desc": "(70/75kWh)",
+              "battery_cap_series_desc": "标准续航级",
+              "charging_time_desc_detail": "约46分钟",
+              "battery_occupied": false
+            },
+            {
+              "progress": 44.0,
+              "battery_cap_level": 1,
+              "lower_case_desc": "(70/75kWh)",
+              "battery_cap_series_desc": "标准续航级",
+              "charging_time_desc_detail": ">60分钟",
+              "battery_occupied": false
+            },
+            {
+              "progress": 31.0,
+              "battery_cap_level": 1,
+              "lower_case_desc": "(70/75kWh)",
+              "battery_cap_series_desc": "标准续航级",
+              "charging_time_desc_detail": ">60分钟",
+              "battery_occupied": false
+            },
+            {
+              "progress": 6.0,
+              "battery_cap_level": 1,
+              "lower_case_desc": "(70/75kWh)",
+              "battery_cap_series_desc": "标准续航级",
+              "charging_time_desc_detail": ">60分钟",
+              "battery_occupied": false
+            }
+          ]
+        },
+        {
+          "battery_cap_level": 2,
+          "battery_tab_name": "长续 (4/4)",
+          "wait_in_line": 0,
+          "waiting_desc": "正在排队",
+          "nav_count": 1,
+          "naving_desc": "正在前往",
+          "battery_list": [
+            {
+              "progress": 100.0,
+              "battery_cap_level": 2,
+              "lower_case_desc": "(400V 100kWh)",
+              "battery_cap_series_desc": "长续航级",
+              "charging_time_desc_detail": "可用",
+              "battery_occupied": false
+            },
+            {
+              "progress": 100.0,
+              "battery_cap_level": 2,
+              "lower_case_desc": "(400V 100kWh)",
+              "battery_cap_series_desc": "长续航级",
+              "charging_time_desc_detail": "可用",
+              "battery_occupied": false
+            },
+            {
+              "progress": 100.0,
+              "battery_cap_level": 2,
+              "lower_case_desc": "(400V 100kWh)",
+              "battery_cap_series_desc": "长续航级",
+              "charging_time_desc_detail": "可用",
+              "battery_occupied": false
+            },
+            {
+              "progress": 100.0,
+              "battery_cap_level": 2,
+              "lower_case_desc": "(400V 100kWh)",
+              "battery_cap_series_desc": "长续航级",
+              "charging_time_desc_detail": "可用",
+              "battery_occupied": false
+            }
+          ]
+        }
+      ],
+      "battery_occupied_reminder": "已分配\n指该电池已分配给下单成功排队等待换电的用户"
+    }
+  },
+  {
+    "battery": {
+      "hide_battery_info": false,
+      "wait_in_line": 0,
+      "wait_in_line_desc": "总排队",
+      "estimated_wait_in_line": 1,
+      "estimated_wait_in_line_desc": "到站预计排队",
+      "nav_count_desc": "总前往",
+      "battery_count": 7,
+      "battery_valid_count": 3,
+      "battery_cap_level_sort_list": [
+        {
+          "battery_cap_level": 1,
+          "battery_tab_name": "标续 (1/4)",
+          "wait_in_line": 0,
+          "waiting_desc": "正在排队",
+          "nav_count": 1,
+          "naving_desc": "正在前往",
+          "battery_list": [
+            {
+              "progress": 100.0,
+              "battery_cap_level": 1,
+              "lower_case_desc": "(70/75kWh)",
+              "battery_cap_series_desc": "标准续航级",
+              "charging_time_desc_detail": "可用",
+              "battery_occupied": false
+            },
+            {
+              "progress": 84.0,
+              "battery_cap_level": 1,
+              "lower_case_desc": "(70/75kWh)",
+              "battery_cap_series_desc": "标准续航级",
+              "charging_time_desc_detail": "约12分钟",
+              "battery_occupied": false
+            },
+            {
+              "progress": 50.0,
+              "battery_cap_level": 1,
+              "lower_case_desc": "(70/75kWh)",
+              "battery_cap_series_desc": "标准续航级",
+              "charging_time_desc_detail": "约46分钟",
+              "battery_occupied": false
+            },
+            {
+              "progress": 24.0,
+              "battery_cap_level": 1,
+              "lower_case_desc": "(70/75kWh)",
+              "battery_cap_series_desc": "标准续航级",
+              "charging_time_desc_detail": ">60分钟",
+              "battery_occupied": false
+            }
+          ]
+        },
+        {
+          "battery_cap_level": 2,
+          "battery_tab_name": "长续 (2/3)",
+          "wait_in_line": 0,
+          "waiting_desc": "正在排队",
+          "nav_count": 0,
+          "naving_desc": "正在前往",
+          "battery_list": [
+            {
+              "progress": 100.0,
+              "battery_cap_level": 2,
+              "lower_case_desc": "(400V 100kWh)",
+              "battery_cap_series_desc": "长续航级",
+              "charging_time_desc_detail": "可用",
+              "battery_occupied": false
+            },
+            {
+              "progress": 100.0,
+              "battery_cap_level": 2,
+              "lower_case_desc": "(400V 100kWh)",
+              "battery_cap_series_desc": "长续航级",
+              "charging_time_desc_detail": "可用",
+              "battery_occupied": false
+            },
+            {
+              "progress": 22.0,
+              "battery_cap_level": 2,
+              "lower_case_desc": "(400V 100kWh)",
+              "battery_cap_series_desc": "长续航级",
+              "charging_time_desc_detail": ">60分钟",
+              "battery_occupied": false
+            }
+          ]
+        },
+        {
+          "battery_tab_name": "其他 (7)",
+          "wait_in_line": 0,
+          "waiting_desc": "正在排队",
+          "nav_count": 0,
+          "naving_desc": "正在前往",
+          "battery_list": [
+            {
+              "progress": 100.0,
+              "battery_cap_level": 5,
+              "lower_case_desc": "(60kWh)",
+              "battery_cap_series_desc": "乐道标准续航级",
+              "battery_occupied": false
+            },
+            {
+              "progress": 100.0,
+              "battery_cap_level": 6,
+              "lower_case_desc": "(85kWh)",
+              "battery_cap_series_desc": "乐道长续航级",
+              "battery_occupied": false
+            },
+            {
+              "progress": 100.0,
+              "battery_cap_level": 8,
+              "lower_case_desc": "(900V 102kWh)",
+              "battery_cap_series_desc": "蔚来长续航级",
+              "battery_occupied": false
+            },
+            {
+              "progress": 100.0,
+              "battery_cap_level": 8,
+              "lower_case_desc": "(900V 102kWh)",
+              "battery_cap_series_desc": "蔚来长续航级",
+              "battery_occupied": false
+            },
+            {
+              "progress": 49.0,
+              "battery_cap_level": 6,
+              "lower_case_desc": "(85kWh)",
+              "battery_cap_series_desc": "乐道长续航级",
+              "battery_occupied": false
+            },
+            {
+              "progress": 38.0,
+              "battery_cap_level": 5,
+              "lower_case_desc": "(60kWh)",
+              "battery_cap_series_desc": "乐道标准续航级",
+              "battery_occupied": false
+            },
+            {
+              "progress": 33.0,
+              "battery_cap_level": 8,
+              "lower_case_desc": "(900V 102kWh)",
+              "battery_cap_series_desc": "蔚来长续航级",
+              "battery_occupied": false
+            }
+          ]
+        }
+      ],
+      "battery_occupied_reminder": "已分配\n指该电池已分配给下单成功排队等待换电的用户"
+    }
+  }
+]

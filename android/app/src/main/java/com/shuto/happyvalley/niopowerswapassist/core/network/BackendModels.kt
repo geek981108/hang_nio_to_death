@@ -435,6 +435,7 @@ data class StationAvailableBatteryDto(
 data class StationBatteryReadinessDto(
     @SerialName("slot_id") val slotId: Int? = null,
     @SerialName("battery_cap_series") val batteryCapSeries: Int? = null,
+    @SerialName("battery_cap_level") val batteryCapLevel: Int? = null,
     @SerialName("capacity_kwh") val capacityKwh: Double? = null,
     @SerialName("progress_percent") val progressPercent: Double? = null,
     @SerialName("battery_occupied") val batteryOccupied: Boolean? = null,
