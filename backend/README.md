@@ -98,7 +98,11 @@ cargo run --release
 默认仅监听 `127.0.0.1:8080`。未配置 `STATION_URL` 时服务仍会启动，订单导入和查询可以使用，
 `GET /api/v1/status` 会显示 `station_configured: false`。
 
-也可以用 Docker 常驻运行：
+推荐新安装使用仓库根目录的 [docker-compose.yaml](../docker-compose.yaml) 与
+[`deploy.sh`](../deploy.sh)，一键构建并启动后端和 PostgreSQL 18、等待健康检查，详见
+[根目录快速构建与部署](../README.md#快速构建与部署)。原有 `backend/compose.yaml` 保留兼容，
+仍可在 `backend/` 目录用下述方式运行旧部署；不要混用不同项目名/数据卷：
+
 
 ```bash
 docker compose up -d --build

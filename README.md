@@ -19,6 +19,53 @@
 
 ---
 
+## 快速构建与部署
+
+在仓库根目录使用统一的 Makefile：
+
+| 命令 | 用途 |
+| --- | --- |
+| `make all`（或 `make`） | 构建 Rust、Android、iOS 和后端 Docker 镜像 |
+| `make rust` | 按 Cargo.lock 构建 release 二进制：`backend/target/release/nio-swap-history-backend` |
+| `make android` | Gradle Wrapper 构建 FOSS Debug/Release APK，输出到 `android/app/build/outputs/apk/foss/` |
+| `make ios`（或 `make iOS`） | CocoaPods 锁定依赖、Xcode Release 模拟器编译，输出到 `build/ios/Build/Products/` |
+| `make docker` | 构建本地后端镜像 `nio-swap-history-backend:local`，无需数据库或部署密钥 |
+
+Rust 需要 Rust/Cargo 与 PostgreSQL 客户端开发库（macOS 可使用 Homebrew libpq，Linux 使用 libpq-dev）；Android 需要 JDK 17 和匹配项目的 Android SDK；iOS 需要 macOS、Xcode 和 CocoaPods；Docker 需要 Docker Engine/Compose v2。Linux 服务器只需要执行 `make rust`、`make docker` 或下面的部署脚本，不需要 Android/iOS 工具链。
+
+Android 可以用 `make android ANDROID_TASKS=:app:assembleAmapDebug` 构建其他 flavor；Release 签名沿用项目已有机制。iOS 如需设备 SDK（而非模拟器）可用 `make ios IOS_DESTINATION='generic/platform=iOS'`；需要正常签名时额外指定 `IOS_CODE_SIGNING_ALLOWED=YES` 并配置自己的签名身份。默认两端只编译，不安装、分发或发布 App。
+
+### 一键部署后端 + PostgreSQL
+
+新安装使用根目录 [docker-compose.yaml](docker-compose.yaml)，仅有 `backend` 和 `pg` 两个服务：
+
+```bash
+cp .env.example .env
+chmod 600 .env
+# 分别运行 openssl rand -hex 32，生成两个不同的值，
+# 编辑 .env 中的 POSTGRES_PASSWORD、API_KEY；再按需配置 NIO 上游信息。
+./deploy.sh --check
+./deploy.sh
+```
+
+启动前校验环境，先构建后端，再启动或更新两个容器并等待 PostgreSQL 和后端的 `/healthz` 健康检查；后端启动时自动执行 Diesel 数据库迁移。重复运行 `./deploy.sh` 即可更新，不删除 PostgreSQL 命名数据卷。已有本地镜像可用 `./deploy.sh --no-build`（如自定义镜像名，先用 `make docker NIO_BACKEND_IMAGE=your-image:tag` 构建相同标签）；可用 `--env-file PATH`、`--project-name NAME`、`--wait-timeout SECONDS` 指定独立部署配置。
+
+```bash
+curl --fail http://127.0.0.1:8080/healthz
+docker compose ps
+docker compose logs --tail 100 backend
+docker compose stop       # 停止服务，保留数据
+docker compose start      # 重新启动
+```
+
+默认项目名为 `nio`，数据库使用 PostgreSQL 18 的持久卷 `postgres-data`。数据库不发布宿主机端口；后端只映射到宿主机 loopback（`NIO_PORT` 可改端口），对外使用前请配置 HTTPS 反向代理并保留 API 鉴权。根目录 `.env` 可直接填写 [backend/.env.example](backend/.env.example) 中所需的业务变量；容器连接地址和监听地址由 Compose 管理。首次启动可先不填账号凭据，验证健康后再配置；通知/签到等选项按个人需要开启。生产环境的账号凭据、API 密钥和证书只保留于 gitignored 的私有配置；不要通过 `docker compose config` 打印带真实凭据的完整配置。
+
+**已有部署注意：** 根目录方案是独立的自托管安装，不自动迁移旧 `backend/compose.yaml` 的项目卷或现有 systemd 外部 PostgreSQL 数据。迁移前确认原项目名、PostgreSQL 大版本和卷/数据库内容，按原版本备份恢复或显式复用经核对的数据卷；同一数据库不要同时运行两套后端。保留持久卷对应的原数据库密码（修改 `.env` 不会自动修改已有 PostgreSQL 角色密码）。不要执行 `docker compose down -v`，也不要把外部生产数据库误当成新的空数据库。
+
+更多业务配置、租户初始化、原生 systemd 安装和可选车控证书配置见 [后端 README](backend/README.md)。
+
+---
+
 ## Android 客户端
 
 Android 原生客户端位于 [`android/`](android/README.md)，使用 Jetpack Compose，支持本机直连、自托管服务和手动凭据三种数据源，以及车辆状态、车控、换电站、充电/行程洞察、路线、2D 车图、胎压胎温、桌面小组件和可选 Unity 3D 车库。官方 Unity 导出与客户端证书不随仓库分发；公开构建使用 2D 回退，私有 3D 模块和私有凭据的配置方式见 Android README 与 [SECURITY.md](SECURITY.md)。
