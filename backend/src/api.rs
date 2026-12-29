@@ -1835,6 +1835,8 @@ async fn nearest_station_live(
         queue: live.queue,
         battery_readiness: live.battery_readiness,
         available_75_count: live.available_75_count,
+        available_75_count_complete: live.available_75_count_complete,
+        unclassified_standard_range_ready_count: live.unclassified_standard_range_ready_count,
         available_75_batteries: live.available_75_batteries,
     }))
 }
@@ -1908,6 +1910,8 @@ async fn station_live(state: &AppState, station_id: String) -> Result<StationLiv
             production_date: battery.production_date,
         })
         .collect::<Vec<_>>();
+    let (available_75_count_complete, unclassified_standard_range_ready_count) =
+        crate::models::station_75_inventory_status(&details.battery_readiness);
     Ok(StationLiveStatus {
         station_id,
         station_name,
@@ -1922,6 +1926,8 @@ async fn station_live(state: &AppState, station_id: String) -> Result<StationLiv
         queue: details.queue,
         battery_readiness: details.battery_readiness,
         available_75_count: available_75_batteries.len(),
+        available_75_count_complete,
+        unclassified_standard_range_ready_count,
         available_75_batteries,
     })
 }

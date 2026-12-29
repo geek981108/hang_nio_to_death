@@ -241,3 +241,9 @@ Android 原生客户端位于 [`android/`](android/README.md)，使用 Jetpack C
 - [x] Apple TV 客厅展厅版（含展厅屏保与 iPhone 局域网一键配对，为后续 HomeView 铺路）
 - [ ] App 蓝牙数字钥匙与近场车控协议
 - [x] Android 客户端版本（源码与文档见 [android/README.md](android/README.md) 和 [docs/ANDROID_API.md](docs/ANDROID_API.md)）
+
+### 换电站库存 API 兼容（2026-12-29）
+
+适配新版站点详情数据：`battery_cap_level=1` 表示 70/75 kWh 标续家族，`2` 表示 100 kWh 长续，`5/6/8` 分别表示 60/85/102 kWh。保留旧 `battery_cap_series` 与精确容量逻辑；当上游不再提供电池系列、编号、仓位时，不猜测 70 或 75，也不显示虚构仓号和生产日期。新版 `charging_time_desc_detail` 直接显示「约46分钟」「>60分钟」等文案，不生成精确完成时间。
+
+后端的 `available_75_count` 是已确认精确 75 kWh 的数量；`available_75_count_complete=false` 表示数量不完整，`unclassified_standard_range_ready_count` 单列就绪但无法区分 70/75 的标续电池。旧客户端仍能解析原有字段；新版 iOS、Widget、Watch、tvOS 及 Android 使用新语义。电池就绪不保证实际分配。

@@ -15,6 +15,7 @@ struct BatteryModel: Identifiable, Hashable {
     let isOccupied: Bool
     let manufactureDate: String?
     let slotID: Int
+    var chargingTimeDescription: String? = nil
     var readinessKnown = true
     var progressKnown = true
 
@@ -30,6 +31,18 @@ struct BatteryModel: Identifiable, Hashable {
 
     var progressText: String {
         progressKnown ? "\(Int(chargingProgress.rounded()))%" : "—"
+    }
+
+    var chargingTimeText: String? {
+        if let description = chargingTimeDescription?.trimmingCharacters(in: .whitespacesAndNewlines), !description.isEmpty, Int(description) == nil { return description }
+        if let minutes = chargingRemainingMinutes, minutes > 0 { return "约 \(minutes) 分钟" }
+        return nil
+    }
+
+    static func capacityLabel(capacity: Double?, series: Int?, level: Int?) -> String {
+        if let capacity, [60, 70, 75, 85, 100, 102, 150].contains(capacity) { return "\(Int(capacity)) kWh" }
+        switch series { case 0: return "70 kWh"; case 3: return "75 kWh"; case 2: return "100 kWh"; case 8: return "102 kWh"; default: break }
+        switch level { case 1: return "70/75 kWh"; case 2: return "100 kWh"; case 5: return "60 kWh"; case 6: return "85 kWh"; case 8: return "102 kWh"; default: return "容量未知" }
     }
 
     var groupName: String {

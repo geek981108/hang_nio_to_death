@@ -286,30 +286,35 @@ enum SwapStationPayloadParser {
             throw SwapStationError.invalidPayload(field: "根节点")
         }
 
-        let groupedBatteries = payload.battery.batteryCapLevelSortList?.flatMap(\.batteryList) ?? []
+        let groupedBatteries = payload.battery.batteryCapLevelSortList?.flatMap { group in group.batteryList.map { ($0, group.batteryCapLevel) } } ?? []
         let rawBatteries = groupedBatteries.isEmpty
-            ? (payload.battery.batteryList ?? [])
+            ? (payload.battery.batteryList ?? []).map { ($0, Optional<Int>.none) }
             : groupedBatteries
 
-        let batteries = rawBatteries.map { raw -> BatteryModel in
+        let batteries = rawBatteries.enumerated().map { index, pair -> BatteryModel in
+            let (raw, groupLevel) = pair
             let batteryID = raw.batteryID ?? ""
             let description = raw.lowerCaseDescription?
                 .replacingOccurrences(of: "(", with: "")
                 .replacingOccurrences(of: ")", with: "") ?? ""
             let type = batteryType(
                 series: raw.batteryCapSeries,
+                level: raw.batteryCapLevel ?? groupLevel,
                 batteryID: batteryID,
                 description: description
             )
 
             return BatteryModel(
-                id: batteryID.isEmpty ? "slot-\(raw.slotID.value)" : batteryID,
+                id: batteryID.isEmpty ? "anonymous-\(index)" : batteryID,
                 chargingProgress: min(max(raw.progress.value, 0), 100),
                 batteryType: type,
-                chargingRemainingMinutes: raw.chargingTimeDescription.value > 0 ? raw.chargingTimeDescription.value : nil,
+                chargingRemainingMinutes: raw.chargingTimeDescription.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }.flatMap { $0 > 0 && $0 <= 1440 ? $0 : nil },
                 isOccupied: raw.batteryOccupied.value,
                 manufactureDate: manufactureDate(from: batteryID),
-                slotID: raw.slotID.value
+                slotID: raw.slotID.value,
+                chargingTimeDescription: raw.chargingTimeDescription,
+                readinessKnown: raw.occupancyKnown,
+                progressKnown: raw.progressKnown
             )
         }
 
@@ -342,6 +347,7 @@ enum SwapStationPayloadParser {
 
     private static func batteryType(
         series: Int?,
+        level: Int?,
         batteryID: String,
         description: String
     ) -> String {
@@ -355,6 +361,7 @@ enum SwapStationPayloadParser {
         let compactDescription = description
             .lowercased()
             .replacingOccurrences(of: " ", with: "")
+        if compactDescription.contains("102") { return "102 kWh" }
         if compactDescription.contains("70"), compactDescription.contains("75") {
             guard !batteryID.isEmpty else { return "70/75 kWh" }
             return batteryID.hasPrefix("P007") ? "70 kWh" : "75 kWh"
@@ -366,7 +373,10 @@ enum SwapStationPayloadParser {
             return batteryID.hasPrefix("P007") ? "70 kWh" : "75 kWh"
         }
         if compactDescription.contains("70") { return "70 kWh" }
-        return description
+        if compactDescription.contains("85") { return "85 kWh" }
+        if compactDescription.contains("60") { return "60 kWh" }
+        let mapped = BatteryModel.capacityLabel(capacity: nil, series: series, level: level)
+        return mapped != "容量未知" ? mapped : (description.isEmpty ? "容量未知" : description)
     }
 
     private static func manufactureDate(from batteryID: String) -> String? {
@@ -440,30 +450,37 @@ private struct BatteryPayload: Decodable {
 
 private struct BatteryGroup: Decodable {
     let batteryList: [BatteryDTO]
+    let batteryCapLevel: Int?
 
-    enum CodingKeys: String, CodingKey { case batteryList = "battery_list" }
+    enum CodingKeys: String, CodingKey { case batteryList = "battery_list"; case batteryCapLevel = "battery_cap_level" }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         batteryList = (try? container.decode([BatteryDTO].self, forKey: .batteryList)) ?? []
+        batteryCapLevel = (try? container.decode(Int.self, forKey: .batteryCapLevel)) ?? (try? container.decode(String.self, forKey: .batteryCapLevel)).flatMap(Int.init)
     }
 }
 
 private struct BatteryDTO: Decodable {
     let batteryID: String?
     let batteryCapSeries: Int?
+    let batteryCapLevel: Int?
     let progress: FlexibleDouble
+    let progressKnown: Bool
+    let occupancyKnown: Bool
     let lowerCaseDescription: String?
-    let chargingTimeDescription: FlexibleInt
+    let chargingTimeDescription: String?
     let batteryOccupied: FlexibleBool
     let slotID: FlexibleInt
 
     enum CodingKeys: String, CodingKey {
         case batteryID = "battery_id"
         case batteryCapSeries = "battery_cap_series"
+        case batteryCapLevel = "battery_cap_level"
         case progress
         case lowerCaseDescription = "lower_case_desc"
         case chargingTimeDescription = "charging_time_desc"
+        case chargingTimeDetail = "charging_time_desc_detail"
         case batteryOccupied = "battery_occupied"
         case slotID = "slot_id"
     }
@@ -471,12 +488,22 @@ private struct BatteryDTO: Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         batteryID = try? container.decode(String.self, forKey: .batteryID)
-        batteryCapSeries = (try? container.decode(FlexibleInt.self, forKey: .batteryCapSeries))?.value
-        progress = (try? container.decode(FlexibleDouble.self, forKey: .progress)) ?? .zero
+        batteryCapSeries = (try? container.decode(Int.self, forKey: .batteryCapSeries)) ?? (try? container.decode(String.self, forKey: .batteryCapSeries)).flatMap(Int.init)
+        batteryCapLevel = (try? container.decode(Int.self, forKey: .batteryCapLevel)) ?? (try? container.decode(String.self, forKey: .batteryCapLevel)).flatMap(Int.init)
+        let rawProgress = (try? container.decode(Double.self, forKey: .progress)) ?? (try? container.decode(String.self, forKey: .progress)).flatMap(Double.init)
+        progressKnown = rawProgress.map { $0.isFinite && (0...100).contains($0) } == true
+        progress = FlexibleDouble(value: progressKnown ? (rawProgress ?? 0) : 0)
+        let rawOccupied = (try? container.decode(Bool.self, forKey: .batteryOccupied))
+            ?? (try? container.decode(Int.self, forKey: .batteryOccupied)).flatMap { $0 == 0 ? false : ($0 == 1 ? true : nil) }
+            ?? (try? container.decode(String.self, forKey: .batteryOccupied)).flatMap { value in
+                switch value.lowercased() { case "1", "true", "yes": return true; case "0", "false", "no": return false; default: return nil }
+            }
+        occupancyKnown = rawOccupied != nil
         lowerCaseDescription = try? container.decode(String.self, forKey: .lowerCaseDescription)
-        chargingTimeDescription = (try? container.decode(FlexibleInt.self, forKey: .chargingTimeDescription)) ?? .zero
-        batteryOccupied = (try? container.decode(FlexibleBool.self, forKey: .batteryOccupied)) ?? .falseValue
-        slotID = (try? container.decode(FlexibleInt.self, forKey: .slotID)) ?? .zero
+        chargingTimeDescription = (try? container.decode(FlexibleString.self, forKey: .chargingTimeDetail))?.value
+            ?? (try? container.decode(FlexibleString.self, forKey: .chargingTimeDescription))?.value
+        batteryOccupied = FlexibleBool(value: rawOccupied ?? false)
+        slotID = FlexibleInt(value: (try? container.decode(Int.self, forKey: .slotID)) ?? (try? container.decode(String.self, forKey: .slotID)).flatMap(Int.init) ?? 0)
     }
 }
 
@@ -586,8 +613,8 @@ private struct FlexibleString: Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         if let value = try? container.decode(String.self) { self.value = value; return }
-        if let value = try? container.decode(Double.self) { self.value = String(value); return }
         if let value = try? container.decode(Int.self) { self.value = String(value); return }
+        if let value = try? container.decode(Double.self) { self.value = String(value); return }
         self.value = ""
     }
 }

@@ -3668,6 +3668,28 @@ struct NIOPowerSwapAssistTests {
         #expect(TVPairingWire.parseHTTPRequest(from: badPath) == .failure(.notFound))
     }
 
+    @Test func anonymousStationFamilyAndChargeDescription() throws {
+        let raw = """
+        {"battery":{"battery_cap_level_sort_list":[{"battery_cap_level":1,"battery_list":[
+          {"progress":100,"battery_occupied":false,"charging_time_desc_detail":"可用"},
+          {"progress":52,"battery_occupied":false,"charging_time_desc_detail":"约46分钟"},
+          {"progress":31,"battery_occupied":false,"charging_time_desc_detail":">60分钟"}]},
+          {"battery_cap_level":2,"battery_list":[{"progress":100,"battery_occupied":false}]}]}}
+        """
+        let result = try SwapStationPayloadParser.parse(Data(raw.utf8))
+        #expect(result.batteries.filter { $0.groupName == "70/75 kWh" }.count == 3)
+        #expect(result.batteries.filter { $0.groupName == "100 kWh" }.count == 1)
+        #expect(Set(result.batteries.map(\.id)).count == 4)
+        #expect(result.batteries.allSatisfy { $0.slotID == 0 && $0.manufactureDate == nil && $0.chargingRemainingMinutes == nil })
+        #expect(result.batteries.contains { $0.chargingTimeText == "约46分钟" })
+        #expect(result.batteries.contains { $0.chargingTimeText == ">60分钟" })
+        let api = """
+        {"station_id":"test","station_name":"站","available_75_count":0,"available_75_count_complete":false,"unclassified_standard_range_ready_count":2,"available_75_batteries":[]}
+        """
+        let status = try JSONDecoder().decode(NIOStationLiveStatus.self, from: Data(api.utf8))
+        #expect(QueryStationBatteryIntent.spokenResult(for: status, requestedName: "站").contains("实际75千瓦时数量未知"))
+    }
+
     @Test func stationBatteryShortcutSpeaksCountAndEveryKnownProductionDate() {
         let status = NIOStationLiveStatus(
             stationID: "PS-NIO-test",

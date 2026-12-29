@@ -486,8 +486,14 @@ struct ContentView: View {
                 Spacer(minLength: 0)
             }
 
+            if viewModel.exactStandardRangeInventoryUnknown {
+                Label("标续 70/75 kWh 无法区分具体容量，请查看标续分组", systemImage: "info.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+            }
             if !viewModel.batteries.isEmpty, !viewModel.isStale,
                viewModel.stationServiceState?.allowsSwap == true,
+               !viewModel.exactStandardRangeInventoryUnknown,
                viewModel.visibleBatteries.allSatisfy({ $0.status != .unknown }),
                !viewModel.visibleBatteries.isEmpty || !viewModel.batteries.contains(where: { $0.batteryType == "容量未知" }) {
                 HStack(alignment: .bottom) {

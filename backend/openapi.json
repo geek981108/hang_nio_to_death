@@ -2689,8 +2689,12 @@
             "type": "array"
           },
           "available_75_count": {
-            "description": "满足可换筛选条件的 75 kWh 电池数量。",
+            "description": "已确认精确 75 kWh 且满足可换筛选条件的电池数；非完整库存时为下限。",
             "type": "integer"
+          },
+          "available_75_count_complete": {
+            "description": "是否可完整判断精确75度可用数量。",
+            "type": "boolean"
           },
           "battery_readiness": {
             "description": "站内电池充电进度，不等于保证可换。",
@@ -2782,6 +2786,10 @@
           "straight_line_distance_km": {
             "description": "车辆上报位置到站点的地理直线距离，公里；不是道路距离。",
             "type": "number"
+          },
+          "unclassified_standard_range_ready_count": {
+            "description": "已就绪但无法区分70/75 kWh的标续电池数。",
+            "type": "integer"
           }
         },
         "required": [
@@ -2799,6 +2807,8 @@
           "queue",
           "battery_readiness",
           "available_75_count",
+          "available_75_count_complete",
+          "unclassified_standard_range_ready_count",
           "available_75_batteries"
         ],
         "type": "object"
@@ -4288,6 +4298,18 @@
       "StationBatteryReadiness": {
         "description": "站内电池充电进度与预计完成时间；充电完成不保证可立即换入。不会返回电池 ID。",
         "properties": {
+          "battery_cap_level": {
+            "anyOf": [
+              {
+                "description": "上游容量家族：1=70/75 kWh、2=100 kWh、5=60 kWh、6=85 kWh、8=102 kWh。",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "与系列代码不同；缺失时为 null。"
+          },
           "battery_cap_series": {
             "anyOf": [
               {
@@ -4339,7 +4361,7 @@
           "charging_time_description": {
             "anyOf": [
               {
-                "description": "上游 charging_time_desc 原文。",
+                "description": "优先上游 charging_time_desc_detail 原文，兼容 charging_time_desc。",
                 "type": "string"
               },
               {
@@ -4389,6 +4411,7 @@
         "required": [
           "slot_id",
           "battery_cap_series",
+          "battery_cap_level",
           "capacity_kwh",
           "progress_percent",
           "battery_occupied",
@@ -4556,8 +4579,12 @@
             "type": "array"
           },
           "available_75_count": {
-            "description": "满足可换筛选条件的 75 kWh 电池数量。",
+            "description": "已确认精确 75 kWh 且满足可换筛选条件的电池数；非完整库存时为下限。",
             "type": "integer"
+          },
+          "available_75_count_complete": {
+            "description": "是否可完整判断精确75度可用数量。",
+            "type": "boolean"
           },
           "battery_readiness": {
             "description": "站内电池充电进度，不等于保证可换。",
@@ -4645,6 +4672,10 @@
               "$ref": "#/components/schemas/StationStatusTag"
             },
             "type": "array"
+          },
+          "unclassified_standard_range_ready_count": {
+            "description": "已就绪但无法区分70/75 kWh的标续电池数。",
+            "type": "integer"
           }
         },
         "required": [
@@ -4661,6 +4692,8 @@
           "queue",
           "battery_readiness",
           "available_75_count",
+          "available_75_count_complete",
+          "unclassified_standard_range_ready_count",
           "available_75_batteries"
         ],
         "type": "object"

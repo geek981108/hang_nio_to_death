@@ -169,6 +169,9 @@ struct WidgetStationSnapshot: Equatable, Sendable {
   let price: String?
   let available75Count: Int
   let batteries: [WidgetStationBattery]
+  var available75CountComplete: Bool? = nil
+  var unclassifiedStandardRangeReadyCount: Int? = nil
+  var readyText: String { available75CountComplete == false ? "标续\(unclassifiedStandardRangeReadyCount ?? 0)块就绪" : "\(available75Count)块可换" }
 }
 
 struct WidgetStationBattery: Equatable, Sendable, Identifiable {
@@ -183,12 +186,16 @@ struct WidgetStationLivePayload: Decodable, Sendable {
   let currentFees: [Fee]
   let available75Count: Int
   let available75Batteries: [Battery]
+  var available75CountComplete: Bool? = nil
+  var unclassifiedStandardRangeReadyCount: Int? = nil
 
   enum CodingKeys: String, CodingKey {
     case stationName = "station_name"
     case currentFees = "current_fees"
     case available75Count = "available_75_count"
     case available75Batteries = "available_75_batteries"
+    case available75CountComplete = "available_75_count_complete"
+    case unclassifiedStandardRangeReadyCount = "unclassified_standard_range_ready_count"
   }
 
   struct Fee: Decodable, Sendable {
@@ -265,7 +272,9 @@ struct WidgetStationLivePayload: Decodable, Sendable {
       name: name,
       price: price,
       available75Count: available75Count,
-      batteries: mappedBatteries
+      batteries: mappedBatteries,
+      available75CountComplete: available75CountComplete,
+      unclassifiedStandardRangeReadyCount: unclassifiedStandardRangeReadyCount
     )
   }
 }
@@ -446,7 +455,7 @@ struct VehicleWidgetView: View {
         HStack(spacing: 4) {
           Image(systemName: "bolt.fill")
             .font(.system(size: 9, weight: .bold))
-          Text("\(station.available75Count)块可换")
+          Text(station.readyText)
           if let price = station.price {
             Text("· \(price)")
           }
@@ -468,7 +477,7 @@ struct VehicleWidgetView: View {
   private func accessoryInlineView(_ snapshot: WidgetVehicleSnapshot) -> some View {
     let range = formatKilometers(snapshot.remainingActualRange ?? snapshot.remainingRange)
     let soc = formatPercent(snapshot.stateOfCharge)
-    let stationSuffix = snapshot.station.map { " · \($0.available75Count)块可换" } ?? ""
+    let stationSuffix = snapshot.station.map { " · \($0.readyText)" } ?? ""
     return Label("NIO \(range) · \(soc)\(stationSuffix)", systemImage: snapshot.statusIcon)
   }
 
@@ -576,7 +585,7 @@ struct VehicleWidgetView: View {
             .lineLimit(1)
         }
         HStack(alignment: .firstTextBaseline, spacing: 5) {
-          Text("\(station.available75Count)")
+          Text(station.available75CountComplete == false ? "—" : "\(station.available75Count)")
             .font(.system(size: 26, weight: .medium, design: .rounded).monospacedDigit())
             .foregroundStyle(NIOWidgetPalette.green)
           VStack(alignment: .leading, spacing: 1) {
@@ -592,7 +601,7 @@ struct VehicleWidgetView: View {
             .lineLimit(1).minimumScaleFactor(0.8)
         }
         if station.batteries.isEmpty {
-          Text("暂无可换 75 kWh 电池")
+          Text(station.available75CountComplete == false ? "标续 \(station.unclassifiedStandardRangeReadyCount ?? 0) 块就绪，75 kWh 未知" : "暂无可换 75 kWh 电池")
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(NIOWidgetPalette.mutedInk)
             .padding(.top, 6)

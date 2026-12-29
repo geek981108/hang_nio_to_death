@@ -90,6 +90,9 @@ final class StationViewModel: ObservableObject {
         return batteries.filter { $0.groupName == preferred }
     }
 
+    var exactStandardRangeInventoryUnknown: Bool {
+        ["70 kWh", "75 kWh"].contains(preferredBatteryType) && batteries.contains { $0.groupName == "70/75 kWh" }
+    }
     var readyCount: Int { visibleBatteries.filter { $0.status == .ready }.count }
     var chargingCount: Int { visibleBatteries.filter { $0.status == .charging }.count }
     var occupiedCount: Int { visibleBatteries.filter { $0.status == .occupied }.count }

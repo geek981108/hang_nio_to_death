@@ -437,3 +437,7 @@ SSE 补充：`BackendEventStreamClient` 对 401/403 停止并显示认证失败�
 - 地图/外部导航：`app/src/main/java/.../core/map/`
 
 > 本文档是静态端点清单，不表示已对任何真实账号执行或验证写操作。实际可用性受车辆/账号权限、服务部署和风控限制。
+
+### 新版站点电池数据
+
+`battery_readiness[].battery_cap_level` 与 `battery_cap_series` 不同：1=70/75 标续（容量未知，不是精确75），2=100、5=60、6=85、8=102。`charging_time_description` 优先上游新版充电时间原文。`available_75_count_complete=false` 表示精确75可用数不完整，`unclassified_standard_range_ready_count` 为已就绪但70/75未区分的数量。缺失 `slot_id` 不可用数组下标代替。

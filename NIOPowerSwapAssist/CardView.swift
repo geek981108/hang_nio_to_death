@@ -22,6 +22,7 @@ struct CardView: View {
 
     var body: some View {
         HStack(spacing: 14) {
+            if batteryModel.slotID > 0 {
             ZStack {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(statusColor.opacity(0.10))
@@ -40,6 +41,7 @@ struct CardView: View {
                 }
             }
             .accessibilityHidden(true)
+            }
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
@@ -72,8 +74,8 @@ struct CardView: View {
                         Label(manufactureDate, systemImage: "calendar")
                     }
                     if batteryModel.status == .charging,
-                       let minutes = batteryModel.chargingRemainingMinutes {
-                        Label("约 \(minutes) 分钟", systemImage: "clock")
+                       let time = batteryModel.chargingTimeText {
+                        Label(time, systemImage: "clock")
                             .foregroundStyle(AppPalette.amber)
                     }
                     Spacer(minLength: 4)

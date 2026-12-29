@@ -55,6 +55,8 @@ pub struct StationBatteryReadiness {
     /// Upstream battery family code. Current observed mapping: 0=70 kWh,
     /// 3=75 kWh, 2=400 V 100 kWh and 8=102 kWh.
     pub battery_cap_series: Option<i64>,
+    /// Upstream capacity family (distinct from series): 1=70/75, 2=100, 5=60, 6=85, 8=102.
+    pub battery_cap_level: Option<i64>,
     pub capacity_kwh: Option<f64>,
     pub progress_percent: Option<f64>,
     pub battery_occupied: Option<bool>,
@@ -66,6 +68,30 @@ pub struct StationBatteryReadiness {
     #[serde(skip_serializing)]
     pub battery_id: Option<String>,
     pub production_date: Option<NaiveDate>,
+}
+
+/// Exact 75 count is complete only if no unknown candidate could be ready.
+/// The separate mixed-family count is a known-ready lower bound, not an exact 75 count.
+pub fn station_75_inventory_status(rows: &[StationBatteryReadiness]) -> (bool, usize) {
+    let unknown_standard_ready = rows
+        .iter()
+        .filter(|battery| {
+            battery.capacity_kwh.is_none()
+                && battery.battery_cap_level == Some(1)
+                && battery.battery_occupied == Some(false)
+                && battery.progress_percent.is_some_and(|soc| soc >= 92.0)
+        })
+        .count();
+    let complete = !rows.is_empty()
+        && !rows.iter().any(|battery| {
+            (battery.capacity_kwh.is_none() || battery.capacity_kwh == Some(75.0))
+                && battery.battery_occupied != Some(true)
+                && !battery.progress_percent.is_some_and(|soc| soc < 92.0)
+                && (battery.capacity_kwh.is_none()
+                    || battery.battery_occupied.is_none()
+                    || battery.progress_percent.is_none())
+        });
+    (complete, unknown_standard_ready)
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -114,7 +140,10 @@ pub struct StationLiveStatus {
     pub notification: Option<String>,
     pub queue: StationLiveQueue,
     pub battery_readiness: Vec<StationBatteryReadiness>,
+    /// Confirmed exact 75 kWh count only; zero is not proof of absence when incomplete.
     pub available_75_count: usize,
+    pub available_75_count_complete: bool,
+    pub unclassified_standard_range_ready_count: usize,
     pub available_75_batteries: Vec<StationAvailableBattery>,
 }
 
@@ -136,7 +165,10 @@ pub struct NearestStationLive {
     pub notification: Option<String>,
     pub queue: StationLiveQueue,
     pub battery_readiness: Vec<StationBatteryReadiness>,
+    /// Confirmed exact 75 kWh count only; zero is not proof of absence when incomplete.
     pub available_75_count: usize,
+    pub available_75_count_complete: bool,
+    pub unclassified_standard_range_ready_count: usize,
     pub available_75_batteries: Vec<StationAvailableBattery>,
 }
 

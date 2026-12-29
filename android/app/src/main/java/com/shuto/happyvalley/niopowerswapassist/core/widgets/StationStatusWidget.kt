@@ -52,7 +52,8 @@ class StationStatusWidget : GlanceAppWidget() {
         val prefs = runCatching { repo.configStore.preferencesFlow.first() }.getOrNull()
         val preferredTier = prefs?.preferredBatteryType ?: BatteryReadinessMapper.ALL_BATTERY_TYPES
         val visible = station?.let { BatteryReadinessMapper.filterBatteries(it.batteries, preferredTier) }.orEmpty()
-        val readyCount = visible.count { it.status == BatterySlotStatus.READY }
+        val exactInventoryUnknown = preferredTier in listOf("70 kWh", "75 kWh") && station?.batteries?.any { it.groupName == "70/75 kWh" } == true
+        val readyCount = if (exactInventoryUnknown) -1 else visible.count { it.status == BatterySlotStatus.READY }
         val chargingCount = visible.count { it.status == BatterySlotStatus.CHARGING }
         val resolvedDistanceKm = station?.distanceKm ?: run {
             val car = repo.dashboard.value?.location?.takeIf { it.isValid }
@@ -131,7 +132,7 @@ private fun StationStripContent(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = if (station == null) "--" else "$readyCount",
+                text = if (station == null || readyCount < 0) "--" else "$readyCount",
                 style = TextStyle(color = heroTint, fontSize = 16.sp, fontWeight = FontWeight.Bold),
                 maxLines = 1
             )
@@ -180,7 +181,7 @@ private fun StationNarrowVerticalContent(
     ) {
         Spacer(GlanceModifier.defaultWeight())
         Text(
-            text = if (station == null) "--" else "$readyCount",
+            text = if (station == null || readyCount < 0) "--" else "$readyCount",
             style = TextStyle(color = heroTint, fontSize = 22.sp, fontWeight = FontWeight.Bold),
             maxLines = 1
         )
@@ -267,7 +268,7 @@ private fun StationSquareContent(
                 verticalAlignment = Alignment.Vertical.Bottom
             ) {
                 Text(
-                    text = "$readyCount",
+                    text = if (readyCount < 0) "--" else "$readyCount",
                     style = TextStyle(color = heroTint, fontSize = 32.sp, fontWeight = FontWeight.Bold),
                     maxLines = 1
                 )
@@ -379,7 +380,7 @@ private fun StationWideContent(
                         .padding(horizontal = 10.dp, vertical = 8.dp)
                 ) {
                     Text(
-                        text = "$readyCount 块",
+                        text = if (readyCount < 0) "未知" else "$readyCount 块",
                         style = TextStyle(color = heroTint, fontSize = 18.sp, fontWeight = FontWeight.Bold),
                         maxLines = 1
                     )
