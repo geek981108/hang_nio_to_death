@@ -8,6 +8,14 @@ struct VehicleLiveActivityPlan: Equatable, Sendable {
 }
 
 enum VehicleLiveActivityPlanner {
+    /// Partial telemetry is not evidence that an active charge or swap ended.
+    static func confirmsIdle(dashboard: VehicleDashboard?, activeOrders: [ActiveServiceOrder]) -> Bool {
+        guard activeOrders.isEmpty, let dashboard,
+              let chargeState = dashboard.chargeStateCode, chargeState != 1,
+              !dashboard.isSwapping else { return false }
+        return ["0", "false"].contains(dashboard.rawSpecialStatusFields?["swapping"] ?? "")
+    }
+
     static func plan(
         dashboard: VehicleDashboard?,
         activeOrders: [ActiveServiceOrder],
@@ -120,6 +128,29 @@ final class VehicleLiveActivityManager {
     private var manuallyDismissedSessionKey: String?
     private var lastPushedSessionKey: String?
     private var lastPushedState: NIOVehicleLiveActivityAttributes.ContentState?
+    // MainActor methods can interleave across awaits. Serialize ActivityKit
+    // mutations and supersede queued telemetry plans with the newest one.
+    private var operationTail: Task<Bool, Never>?
+    private var operationSequence: UInt64 = 0
+    private var latestPlanRevision: UInt64 = 0
+
+    private func serializeActivityOperation(
+        _ operation: @escaping @MainActor () async -> Bool
+    ) async -> Bool {
+        operationSequence &+= 1
+        let sequence = operationSequence
+        let previous = operationTail
+        let task = Task { @MainActor in
+            _ = await previous?.value
+            return await operation()
+        }
+        operationTail = task
+        let result = await task.value
+        if operationSequence == sequence {
+            operationTail = nil
+        }
+        return result
+    }
 
     private var isObservingPushTokens = false
     private var pushToStartTask: Task<Void, Never>?
@@ -200,14 +231,21 @@ final class VehicleLiveActivityManager {
             }
         }
 
-        for activity in Activity<NIOVehicleLiveActivityAttributes>.activities {
-            observe(activity: activity)
-        }
-
         activityUpdatesTask = Task { [weak self] in
             for await activity in Activity<NIOVehicleLiveActivityAttributes>.activityUpdates {
                 guard !Task.isCancelled, let self else { break }
-                self.observe(activity: activity)
+                _ = await self.serializeActivityOperation {
+                    await self.coalesceActivities(sessionKey: activity.attributes.sessionKey)
+                    return self.hasActiveActivity
+                }
+            }
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.serializeActivityOperation {
+                await self.coalesceAllActivities()
+                return self.hasActiveActivity
             }
         }
     }
@@ -218,6 +256,10 @@ final class VehicleLiveActivityManager {
         startPushTokenObservation()
         if let startToken = cachedPushToStartToken {
             await uploadPushToStartToken(startToken, force: force)
+        }
+        _ = await serializeActivityOperation {
+            await self.coalesceAllActivities()
+            return self.hasActiveActivity
         }
         for activity in Activity<NIOVehicleLiveActivityAttributes>.activities {
             observe(activity: activity)
@@ -242,7 +284,37 @@ final class VehicleLiveActivityManager {
         }
     }
 
+    private func preferredActivity(
+        _ activities: [Activity<NIOVehicleLiveActivityAttributes>]
+    ) -> Activity<NIOVehicleLiveActivityAttributes>? {
+        activities.sorted { left, right in
+            let leftObserved = activityStateTasks[left.id] != nil
+            let rightObserved = activityStateTasks[right.id] != nil
+            if leftObserved != rightObserved { return leftObserved }
+            return left.id < right.id
+        }.first
+    }
+
+    private func coalesceActivities(sessionKey: String) async {
+        let sameSession = Activity<NIOVehicleLiveActivityAttributes>.activities.filter {
+            $0.attributes.sessionKey == sessionKey
+        }
+        guard let keeper = preferredActivity(sameSession) else { return }
+        for duplicate in sameSession where duplicate.id != keeper.id {
+            await endActivityAndUnregister(duplicate)
+        }
+        observe(activity: keeper)
+    }
+
+    private func coalesceAllActivities() async {
+        let sessionKeys = Set(Activity<NIOVehicleLiveActivityAttributes>.activities.map(\.attributes.sessionKey))
+        for sessionKey in sessionKeys {
+            await coalesceActivities(sessionKey: sessionKey)
+        }
+    }
+
     private func observe(activity: Activity<NIOVehicleLiveActivityAttributes>) {
+        guard activity.activityState != .ended, activity.activityState != .dismissed else { return }
         let activityID = activity.id
         let sessionKey = activity.attributes.sessionKey
 
@@ -343,6 +415,7 @@ final class VehicleLiveActivityManager {
         force: Bool
     ) async {
         guard !token.isEmpty,
+              Activity<NIOVehicleLiveActivityAttributes>.activities.contains(where: { $0.id == activityID }),
               let config = try? BackendSettingsStore.shared.configuration() else {
             return
         }
@@ -364,6 +437,15 @@ final class VehicleLiveActivityManager {
         )
         do {
             _ = try await client.registerLiveActivityToken(registration)
+            // A delayed registration can finish after an activity was ended.
+            // Remove it rather than resurrecting an obsolete update token.
+            guard Activity<NIOVehicleLiveActivityAttributes>.activities.contains(where: { $0.id == activityID }) else {
+                let deletion = LiveActivityTokenDeleteInput(
+                    deviceID: deviceID, tokenKind: .activityUpdate, activityID: activityID
+                )
+                _ = try? await client.deleteLiveActivityToken(deletion)
+                return
+            }
             lastUploadedSignature[cacheKey] = signature
             lastTokenUploadedAt = Date()
             lastTokenUploadError = nil
@@ -394,7 +476,13 @@ final class VehicleLiveActivityManager {
             return hasActiveActivity
         }
         #endif
-        return await applyPlan(plan, forceStart: forceStart)
+        if forceStart { manuallyDismissedSessionKey = nil }
+        latestPlanRevision &+= 1
+        let revision = latestPlanRevision
+        return await serializeActivityOperation {
+            guard revision == self.latestPlanRevision else { return self.hasActiveActivity }
+            return await self.applyPlan(plan, forceStart: forceStart)
+        }
     }
 
     private func applyPlan(_ plan: VehicleLiveActivityPlan?, forceStart: Bool) async -> Bool {
@@ -420,7 +508,7 @@ final class VehicleLiveActivityManager {
             return !activities.isEmpty
         }
 
-        if let existing = activities.first(where: { $0.attributes.sessionKey == plan.sessionKey }) {
+        if let existing = preferredActivity(activities.filter { $0.attributes.sessionKey == plan.sessionKey }) {
             observe(activity: existing)
             // End any stale activities from previous sessions.
             for stale in activities where stale.id != existing.id && !stale.attributes.sessionKey.hasPrefix("sim:") {
@@ -497,10 +585,14 @@ final class VehicleLiveActivityManager {
         isSimulationActive = false
         #endif
         manuallyDismissedSessionKey = sessionKey
-        lastPushedSessionKey = nil
-        lastPushedState = nil
-        for activity in Activity<NIOVehicleLiveActivityAttributes>.activities {
-            await endActivityAndUnregister(activity)
+        latestPlanRevision &+= 1
+        _ = await serializeActivityOperation {
+            self.lastPushedSessionKey = nil
+            self.lastPushedState = nil
+            for activity in Activity<NIOVehicleLiveActivityAttributes>.activities {
+                await self.endActivityAndUnregister(activity)
+            }
+            return self.hasActiveActivity
         }
     }
 

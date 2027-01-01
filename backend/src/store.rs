@@ -607,7 +607,9 @@ impl Store {
                  token_kind = excluded.token_kind,
                  push_token = excluded.push_token,
                  activity_id = excluded.activity_id,
-                 session_key = excluded.session_key,
+                 session_key = CASE WHEN excluded.token_kind = 'push_to_start'
+                                    THEN live_activity_tokens.session_key
+                                    ELSE excluded.session_key END,
                  activity_mode = excluded.activity_mode,
                  bundle_id = excluded.bundle_id,
                  apns_environment = excluded.apns_environment,
@@ -619,7 +621,11 @@ impl Store {
         .bind(token_kind)
         .bind(push_token)
         .bind(activity_id)
-        .bind(session_key)
+        .bind(if token_kind == "push_to_start" {
+            None
+        } else {
+            session_key
+        })
         .bind(activity_mode)
         .bind(bundle_id)
         .bind(apns_environment)
@@ -728,6 +734,40 @@ impl Store {
                 last_pushed_at: r.last_pushed_at,
             })
             .collect())
+    }
+
+    /// Reuse the session_key column on push-to-start rows for a durable
+    /// per-device start claim. Activity-update rows keep their original meaning.
+    pub async fn claim_live_activity_start(
+        &self,
+        token_id: &str,
+        expected_push_token: &str,
+        session_key: &str,
+    ) -> Result<bool, StoreError> {
+        let affected = db::query(
+            r#"UPDATE live_activity_tokens SET session_key = ? WHERE token_id = ?
+               AND token_kind = 'push_to_start' AND invalidated_at IS NULL
+               AND push_token = ? AND session_key IS DISTINCT FROM ?"#,
+        )
+        .bind(session_key)
+        .bind(token_id)
+        .bind(expected_push_token)
+        .bind(session_key)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected == 1)
+    }
+
+    /// Re-arm starts only after the coordinator observes authoritative idle.
+    pub async fn clear_live_activity_start_claims(&self) -> Result<(), StoreError> {
+        db::query(
+            r#"UPDATE live_activity_tokens SET session_key = NULL
+               WHERE token_kind = 'push_to_start' AND session_key IS NOT NULL"#,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn mark_live_activity_token_pushed(&self, token_id: &str) -> Result<(), StoreError> {
@@ -3003,6 +3043,89 @@ mod tests {
     use crate::models::ImportedBattery;
     use crate::models::StationSnapshot;
     use chrono::TimeZone;
+
+    #[tokio::test]
+    async fn live_activity_start_claim_is_durable_and_rearms_only_after_idle() {
+        let store = match Store::in_memory().await {
+            Ok(store) => store,
+            Err(_) if std::env::var_os("NIO_TEST_POSTGRES_URL").is_none() => return,
+            Err(error) => panic!("PostgreSQL test setup failed: {error}"),
+        };
+        let register = |store: Store, token: &'static str| async move {
+            store
+                .upsert_live_activity_token(
+                    "start:device",
+                    "device",
+                    "push_to_start",
+                    token,
+                    None,
+                    None,
+                    None,
+                    "example.test",
+                    "sandbox",
+                )
+                .await
+                .unwrap();
+        };
+        register(store.clone(), "token-1").await;
+        let (a, b) = tokio::join!(
+            store.claim_live_activity_start("start:device", "token-1", "charging:vehicle"),
+            store.claim_live_activity_start("start:device", "token-1", "charging:vehicle")
+        );
+        assert_ne!(a.unwrap(), b.unwrap());
+        let restarted = store.clone();
+        assert!(
+            !restarted
+                .claim_live_activity_start("start:device", "token-1", "charging:vehicle")
+                .await
+                .unwrap()
+        );
+        register(store.clone(), "token-2").await;
+        assert!(
+            !store
+                .claim_live_activity_start("start:device", "token-1", "charging:vehicle")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_live_activity_start("start:device", "token-2", "charging:vehicle")
+                .await
+                .unwrap()
+        );
+        store
+            .upsert_live_activity_token(
+                "update:device:one",
+                "device",
+                "activity_update",
+                "update-token",
+                Some("one"),
+                Some("charging:vehicle"),
+                Some("charging"),
+                "example.test",
+                "sandbox",
+            )
+            .await
+            .unwrap();
+        store.clear_live_activity_start_claims().await.unwrap();
+        let updates = store
+            .list_active_live_activity_tokens(Some("activity_update"))
+            .await
+            .unwrap();
+        assert_eq!(updates[0].session_key.as_deref(), Some("charging:vehicle"));
+        assert!(
+            store
+                .claim_live_activity_start("start:device", "token-2", "charging:vehicle")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_live_activity_start("start:device", "token-2", "charging:vehicle")
+                .await
+                .unwrap()
+        );
+    }
 
     #[tokio::test]
     async fn vehicle_profile_keeps_cached_image_when_a_refresh_lacks_it() {

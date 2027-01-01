@@ -1458,6 +1458,9 @@ final class VehicleViewModel: ObservableObject {
         #endif
         guard settingsStore === BackendSettingsStore.shared, injectedSession == nil else { return }
         let plan = currentLiveActivityPlan
+        guard plan != nil || VehicleLiveActivityPlanner.confirmsIdle(
+            dashboard: dashboard, activeOrders: activeServiceOrders
+        ) else { return }
         Task { @MainActor [weak self] in
             let running = await VehicleLiveActivityManager.shared.synchronize(
                 plan: plan,

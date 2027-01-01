@@ -2358,6 +2358,7 @@ struct NIOPowerSwapAssistTests {
             stateCode: 2,
             mileage: 12000,
             isSwapping: false,
+            rawSpecialStatusFields: ["swapping": "0"],
             stateOfCharge: 90,
             remainingRange: 450,
             remainingActualRange: 420,
@@ -2380,6 +2381,11 @@ struct NIOPowerSwapAssistTests {
             currentChargingEnergyKWh: nil,
             vehicleName: "我的 ET5T"
         ) == nil)
+
+                #expect(VehicleLiveActivityPlanner.confirmsIdle(dashboard: idleDashboard, activeOrders: []))
+        #expect(!VehicleLiveActivityPlanner.confirmsIdle(dashboard: chargingDashboard, activeOrders: []))
+        #expect(!VehicleLiveActivityPlanner.confirmsIdle(dashboard: nil, activeOrders: []))
+        #expect(!VehicleLiveActivityPlanner.confirmsIdle(dashboard: idleDashboard, activeOrders: [activeOrder]))
 
         // 4. Lock Screen views construct cleanly for both modes.
         for plan in [swapPlan, chargingPlan] {

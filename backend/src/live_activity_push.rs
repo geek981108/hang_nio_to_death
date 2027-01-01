@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -29,7 +29,6 @@ use crate::{
 /// Seconds between Unix epoch (1970-01-01) and Apple's NSDate reference date (2001-01-01).
 pub const APPLE_REFERENCE_DATE_OFFSET_SECONDS: i64 = 978_307_200;
 const JWT_TTL_SECONDS: i64 = 45 * 60;
-const START_COOLDOWN: Duration = Duration::from_secs(180);
 const CHARGING_UPDATE_MIN_INTERVAL: Duration = Duration::from_secs(10);
 const STALE_AFTER_SECONDS: i64 = 20 * 60;
 const APNS_ATTRIBUTES_TYPE: &str = "NIOVehicleLiveActivityAttributes";
@@ -646,8 +645,8 @@ impl LiveVehicleObservation {
                 .or_else(|| json_f64(soc_status, "remaining_actual_range")),
             charge_state: sample.as_ref().map(|s| s.charge_state).or_else(|| {
                 soc_status
-                    .and_then(|s| s.get("chrg_state"))
-                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|s| s.get("charge_state").or_else(|| s.get("chrg_state")))
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
             }),
             charging_power_watts: sample
                 .as_ref()
@@ -670,6 +669,48 @@ impl LiveVehicleObservation {
             swapping: None,
         }
     }
+}
+
+/// Choose a single update token per device, newest first, and return duplicate
+/// or previous-session tokens for silent termination.
+fn partition_update_tokens(
+    mut tokens: Vec<LiveActivityTokenRecord>,
+    session_key: &str,
+) -> (Vec<LiveActivityTokenRecord>, Vec<LiveActivityTokenRecord>) {
+    tokens.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.token_id.cmp(&b.token_id))
+    });
+    let mut matching = Vec::new();
+    let mut stale = Vec::new();
+    let mut devices = HashSet::new();
+    for token in tokens {
+        if token.session_key.as_deref() == Some(session_key)
+            && devices.insert(token.device_id.clone())
+        {
+            matching.push(token);
+        } else {
+            stale.push(token);
+        }
+    }
+    (matching, stale)
+}
+
+/// A missing observation is unknown, not an idle vehicle. Order-only polls
+/// may update an active order; only vehicle-status polls can confirm an end.
+fn should_reconcile_live_state(
+    observation: Option<&LiveVehicleObservation>,
+    active_orders: &[ActiveServiceOrder],
+) -> bool {
+    if !active_orders.is_empty() {
+        return true;
+    }
+    observation.is_some_and(|obs| {
+        obs.charge_state == Some(1)
+            || obs.swapping == Some(true)
+            || (obs.charge_state.is_some() && obs.swapping == Some(false))
+    })
 }
 
 pub fn plan_live_activity(
@@ -926,8 +967,6 @@ struct CoordinatorState {
     last_pushed_state: Option<LiveActivityContentState>,
     last_update_sent_at: Option<Instant>,
     last_push_at: Option<DateTime<Utc>>,
-    /// Maps `(device_id, session_key)` -> when `event: "start"` was last sent so we don't spam starts.
-    start_sent_at: HashMap<(String, String), Instant>,
     simulation: Option<ActiveSimulation>,
 }
 
@@ -935,6 +974,8 @@ pub struct LiveActivityCoordinator {
     store: Store,
     apns: Option<Arc<ApnsClient>>,
     state: Mutex<CoordinatorState>,
+    // Vehicle and order pollers can overlap while awaiting APNs/DB.
+    reconcile: tokio::sync::Mutex<()>,
 }
 
 impl LiveActivityCoordinator {
@@ -943,6 +984,7 @@ impl LiveActivityCoordinator {
             store,
             apns,
             state: Mutex::new(CoordinatorState::default()),
+            reconcile: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1494,29 +1536,37 @@ impl LiveActivityCoordinator {
         let Some(apns) = self.apns.as_ref() else {
             return;
         };
+        let _reconcile = self.reconcile.lock().await;
         if self.is_simulation_running() {
             debug!("skipping live vehicle APNs sync while debug push simulation is running");
             return;
         }
 
-        let observation =
-            match vehicle_payload.and_then(LiveVehicleObservation::from_status_payload) {
-                Some(obs) => Some(obs),
-                None => self
-                    .store
-                    .list_vehicle_snapshots(1)
-                    .await
-                    .ok()
-                    .and_then(|mut list| list.pop())
-                    .map(|s| LiveVehicleObservation::from_snapshot(&s)),
-            };
+        let fresh_observation =
+            vehicle_payload.and_then(LiveVehicleObservation::from_status_payload);
+        let observation = match fresh_observation.clone() {
+            Some(obs) => Some(obs),
+            None => self
+                .store
+                .list_vehicle_snapshots(1)
+                .await
+                .ok()
+                .and_then(|mut list| list.pop())
+                .map(|s| LiveVehicleObservation::from_snapshot(&s)),
+        };
         let active_orders = match self.store.list_active_service_orders(10).await {
             Ok(orders) => orders,
             Err(error) => {
                 warn!(%error, "failed to load active service orders for live activity push");
-                Vec::new()
+                // An unavailable order list is not evidence that a session ended.
+                return;
             }
         };
+        // Order-only refreshes do not carry SOC charge/swap state. Do not treat
+        // the snapshot fallback's unknown state as "not charging".
+        if !should_reconcile_live_state(fresh_observation.as_ref(), &active_orders) {
+            return;
+        }
         let energy_kwh = if live_charging_energy_kwh.is_some() {
             live_charging_energy_kwh
         } else if observation
@@ -1575,6 +1625,11 @@ impl LiveActivityCoordinator {
 
         match plan {
             None => {
+                // Re-arm push-to-start only after authoritative inactive state.
+                if let Err(error) = self.store.clear_live_activity_start_claims().await {
+                    warn!(%error, "failed to clear ended live activity start claims");
+                    return;
+                }
                 let final_state = {
                     let mut guard = self
                         .state
@@ -1584,7 +1639,6 @@ impl LiveActivityCoordinator {
                     guard.active_session_key = None;
                     guard.active_mode = None;
                     guard.last_update_sent_at = None;
-                    guard.start_sent_at.clear();
                     prev
                 };
                 if update_tokens.is_empty() {
@@ -1609,34 +1663,33 @@ impl LiveActivityCoordinator {
                 });
                 let body = build_end_payload(&end_state, now);
                 for token in &update_tokens {
-                    self.deliver_and_handle(apns, token, "end", 10, 0, &body)
-                        .await;
-                    let _ = self
-                        .store
-                        .invalidate_live_activity_token(&token.token_id)
-                        .await;
-                }
-            }
-            Some(plan) => {
-                // 1. End any active update tokens belonging to a DIFFERENT session.
-                let mut matching_update_tokens = Vec::new();
-                let mut stale_session_tokens = Vec::new();
-                for token in update_tokens {
-                    if token.session_key.as_deref() == Some(plan.session_key.as_str()) {
-                        matching_update_tokens.push(token);
-                    } else {
-                        stale_session_tokens.push(token);
-                    }
-                }
-                if !stale_session_tokens.is_empty() {
-                    let end_body = build_end_payload(&plan.state, now);
-                    for token in &stale_session_tokens {
-                        self.deliver_and_handle(apns, token, "end", 10, 0, &end_body)
-                            .await;
+                    if self
+                        .deliver_and_handle(apns, token, "end", 10, 0, &body)
+                        .await
+                    {
                         let _ = self
                             .store
                             .invalidate_live_activity_token(&token.token_id)
                             .await;
+                    }
+                }
+            }
+            Some(plan) => {
+                // End previous sessions and already-created duplicates quietly.
+                let (matching_update_tokens, stale_session_tokens) =
+                    partition_update_tokens(update_tokens, &plan.session_key);
+                if !stale_session_tokens.is_empty() {
+                    let end_body = build_end_payload(&plan.state, now);
+                    for token in &stale_session_tokens {
+                        if self
+                            .deliver_and_handle(apns, token, "end", 10, 0, &end_body)
+                            .await
+                        {
+                            let _ = self
+                                .store
+                                .invalidate_live_activity_token(&token.token_id)
+                                .await;
+                        }
                     }
                 }
 
@@ -1645,45 +1698,41 @@ impl LiveActivityCoordinator {
                     .iter()
                     .map(|t| t.device_id.as_str())
                     .collect();
-                let start_candidates: Vec<LiveActivityTokenRecord> = {
-                    let now_inst = Instant::now();
-                    let mut guard = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.start_sent_at.retain(|_, sent_at| {
-                        now_inst.saturating_duration_since(*sent_at) < START_COOLDOWN
-                    });
-                    start_tokens
-                        .into_iter()
-                        .filter(|token| {
-                            !devices_with_active_activity.contains(token.device_id.as_str())
-                        })
-                        .filter(|token| {
-                            let key = (token.device_id.clone(), plan.session_key.clone());
-                            !guard.start_sent_at.contains_key(&key)
-                        })
-                        .collect()
-                };
-
-                if !start_candidates.is_empty() {
-                    let start_body = build_start_payload(&plan, now);
-                    let exp = now.timestamp() + 300;
-                    for token in &start_candidates {
-                        let delivered = self
-                            .deliver_and_handle(apns, token, "start", 10, exp, &start_body)
-                            .await;
-                        if delivered {
-                            let mut guard = self
-                                .state
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.start_sent_at.insert(
-                                (token.device_id.clone(), plan.session_key.clone()),
-                                Instant::now(),
-                            );
-                            guard.last_push_at = Some(now);
+                // Claim a start persistently BEFORE attempting delivery. If an
+                // update token already exists, claim the session without sending
+                // anything; dismissal or delayed registration must not re-alert.
+                // A network failure may be ambiguous, so never repeat a start for
+                // this active session on a timer. The next confirmed idle re-arms.
+                let start_body = build_start_payload(&plan, now);
+                let exp = now.timestamp() + 300;
+                for token in &start_tokens {
+                    let claimed = match self
+                        .store
+                        .claim_live_activity_start(
+                            &token.token_id,
+                            &token.push_token,
+                            &plan.session_key,
+                        )
+                        .await
+                    {
+                        Ok(value) => value,
+                        Err(error) => {
+                            warn!(%error, "failed to claim live activity start");
+                            continue;
                         }
+                    };
+                    if !claimed || devices_with_active_activity.contains(token.device_id.as_str()) {
+                        continue;
+                    }
+                    if self
+                        .deliver_and_handle(apns, token, "start", 10, exp, &start_body)
+                        .await
+                    {
+                        let mut guard = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.last_push_at = Some(now);
                     }
                 }
 
@@ -1706,7 +1755,11 @@ impl LiveActivityCoordinator {
                             .is_none_or(|t| t.elapsed() >= CHARGING_UPDATE_MIN_INTERVAL),
                     };
                     !matching_update_tokens.is_empty()
-                        && (session_changed || (content_changed && throttle_ok))
+                        && (session_changed
+                            || matching_update_tokens
+                                .iter()
+                                .any(|t| t.last_pushed_at.is_none())
+                            || (content_changed && throttle_ok))
                 };
 
                 if should_send_update {
@@ -1927,10 +1980,12 @@ mod tests {
 
         let update = build_update_payload(&plan.state, now);
         assert_eq!(update["aps"]["event"], "update");
+        assert!(update["aps"].get("alert").is_none());
         assert_eq!(update["aps"]["content-state"]["chargedEnergyKWh"], 18.42);
 
         let end = build_end_payload(&plan.state, now);
         assert_eq!(end["aps"]["event"], "end");
+        assert!(end["aps"].get("alert").is_none());
         assert_eq!(end["aps"]["dismissal-date"], now.timestamp());
     }
 
@@ -1983,6 +2038,81 @@ mod tests {
         assert_eq!(validate_hex_token(valid).unwrap(), valid);
         assert!(validate_hex_token("not-hex").is_err());
         assert!(validate_hex_token("abcd").is_err());
+    }
+
+    #[test]
+    fn order_only_or_partial_poll_does_not_end_or_rearm_charging() {
+        let mut observation = LiveVehicleObservation {
+            vehicle_id: "test-vehicle".into(),
+            soc: Some(22.0),
+            remaining_range: None,
+            remaining_actual_range: Some(49.0),
+            charge_state: Some(1),
+            charging_power_watts: Some(82_500.0),
+            charge_limit_percent: None,
+            swapping: Some(false),
+        };
+        assert!(should_reconcile_live_state(Some(&observation), &[]));
+        let plan = plan_live_activity(Some(&observation), &[], None, "test", Utc::now()).unwrap();
+        assert_eq!(plan.session_key, "charging:test-vehicle");
+        assert!(!should_reconcile_live_state(None, &[]));
+        observation.charge_state = None;
+        assert!(!should_reconcile_live_state(Some(&observation), &[]));
+        observation.charge_state = Some(0);
+        observation.swapping = None;
+        assert!(!should_reconcile_live_state(Some(&observation), &[]));
+        observation.swapping = Some(false);
+        assert!(should_reconcile_live_state(Some(&observation), &[]));
+        assert!(plan_live_activity(Some(&observation), &[], None, "test", Utc::now()).is_none());
+    }
+
+    #[test]
+    fn duplicate_update_tokens_keep_newest_for_each_device() {
+        let t = Utc::now();
+        let token = |id: &str, device: &str, key: &str, seconds: i64| LiveActivityTokenRecord {
+            token_id: id.to_owned(),
+            device_id: device.to_owned(),
+            token_kind: "activity_update".into(),
+            push_token: "synthetic".into(),
+            activity_id: Some(id.to_owned()),
+            session_key: Some(key.to_owned()),
+            activity_mode: Some("charging".into()),
+            bundle_id: "example.test".into(),
+            apns_environment: "sandbox".into(),
+            updated_at: t + chrono::Duration::seconds(seconds),
+            last_pushed_at: None,
+        };
+        let (matching, stale) = partition_update_tokens(
+            vec![
+                token("old", "device-1", "charging:vehicle", 0),
+                token("new", "device-1", "charging:vehicle", 1),
+                token("other", "device-2", "charging:vehicle", 0),
+                token("previous", "device-2", "swap:previous", 2),
+            ],
+            "charging:vehicle",
+        );
+        assert_eq!(
+            matching
+                .iter()
+                .map(|t| t.token_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["new", "other"]
+        );
+        assert_eq!(
+            stale
+                .iter()
+                .map(|t| t.token_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["previous", "old"]
+        );
+    }
+
+    #[test]
+    fn partial_payload_parses_charge_state_without_session_sample_timestamp() {
+        let payload = serde_json::json!({"data":{"vehicle_id":"test","soc_status":{"charge_state":"1","soc":22},"special_status":{"swapping":false}}});
+        let observation = LiveVehicleObservation::from_status_payload(&payload).unwrap();
+        assert_eq!(observation.charge_state, Some(1));
+        assert!(should_reconcile_live_state(Some(&observation), &[]));
     }
 
     #[test]
